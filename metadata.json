@@ -1,0 +1,6 @@
+{
+  "name": "AcessaLê — Lenarge",
+  "description": "Plataforma corporativa de acesso remoto sem autorização e gestão de estações de trabalho para a equipe de TI da Lenarge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

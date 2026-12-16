@@ -1,0 +1,6 @@
+{
+  "serverUrl": "wss://seu-servidor-vdesk.empresa.local/ws/agent",
+  "enrollmentKey": "VDESK-COLE-AQUI-A-CHAVE-GERADA-NO-PAINEL",
+  "groupName": "Matriz — Administrativo",
+  "thumbnailIntervalMs": 10000
+}

@@ -1,0 +1,574 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #0B0D11;
+    color: #F3F4F6;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #0B0D11;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #272B36;
+    border-radius: 4px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #373D4D;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 2.5s seamless splash screen entrance choreography (compositor-only properties) */
+@keyframes vdesk-eye-entrance {
+  0% {
+    transform: scale(1.05, 0.09);
+    opacity: 0.45;
+  }
+  20% {
+    transform: scale(0.99, 1.02);
+    opacity: 1;
+  }
+  26% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  36% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  47% {
+    transform: scale(1.045, 0.055);
+    opacity: 0.96;
+  }
+  62% {
+    transform: scale(0.995, 1.015);
+    opacity: 1;
+  }
+  70% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+}
+
+@keyframes vdesk-eye-loop {
+  0% {
+    transform: scale(1.05, 0.09);
+    opacity: 0.55;
+  }
+  20% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  35% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  46% {
+    transform: scale(1.045, 0.055);
+    opacity: 0.96;
+  }
+  60% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  84% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.05, 0.09);
+    opacity: 0.55;
+  }
+}
+
+@keyframes vdesk-ribbon-flex-a {
+  0% {
+    transform: rotate(-2deg) scale(0.99);
+  }
+  22% {
+    transform: rotate(0deg) scale(1);
+  }
+  36% {
+    transform: rotate(0deg) scale(1);
+  }
+  47% {
+    transform: rotate(-2.2deg) scale(1.012, 0.985);
+  }
+  62% {
+    transform: rotate(0deg) scale(1);
+  }
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes vdesk-ribbon-flex-b {
+  0% {
+    transform: rotate(2deg) scale(0.99);
+  }
+  22% {
+    transform: rotate(0deg) scale(1);
+  }
+  36% {
+    transform: rotate(0deg) scale(1);
+  }
+  47% {
+    transform: rotate(2.2deg) scale(1.012, 0.985);
+  }
+  62% {
+    transform: rotate(0deg) scale(1);
+  }
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes vdesk-center-dot-entrance {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.72;
+  }
+  20% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+  36% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  47% {
+    transform: scale(1.42);
+    opacity: 1;
+  }
+  62% {
+    transform: scale(1);
+    opacity: 0.94;
+  }
+  81% {
+    transform: scale(1.14);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.94;
+  }
+}
+
+@keyframes vdesk-center-bloom-entrance {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.65;
+  }
+  20% {
+    transform: scale(1.08);
+    opacity: 0.88;
+  }
+  36% {
+    transform: scale(1);
+    opacity: 0.82;
+  }
+  47% {
+    transform: scale(1.55);
+    opacity: 1;
+  }
+  62% {
+    transform: scale(1.02);
+    opacity: 0.85;
+  }
+  81% {
+    transform: scale(1.18);
+    opacity: 0.96;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+}
+
+@keyframes vdesk-specular-glide {
+  0% {
+    transform: translateX(-340px);
+    opacity: 0;
+  }
+  22% {
+    transform: translateX(-260px);
+    opacity: 0.65;
+  }
+  58% {
+    transform: translateX(-40px);
+    opacity: 0.75;
+  }
+  92% {
+    transform: translateX(300px);
+    opacity: 0.45;
+  }
+  100% {
+    transform: translateX(360px);
+    opacity: 0;
+  }
+}
+
+@keyframes vdesk-ambient-breath {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.82;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+.vdesk-splash-eye-entrance {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-eye-entrance 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-splash-eye-loop {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-eye-loop 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.vdesk-splash-flex-a {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-ribbon-flex-a 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform;
+}
+
+.vdesk-splash-flex-b {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-ribbon-flex-b 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform;
+}
+
+.vdesk-splash-flex-a-loop {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-ribbon-flex-a 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform;
+}
+
+.vdesk-splash-flex-b-loop {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-ribbon-flex-b 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform;
+}
+
+.vdesk-splash-dot {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-center-dot-entrance 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.vdesk-splash-bloom {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-center-bloom-entrance 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.vdesk-splash-specular {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-specular-glide 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.vdesk-splash-ambient {
+  animation: vdesk-ambient-breath 2.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* 2.5s remote-access connection alert choreography -> calm resting center pulse */
+@keyframes vdesk-remote-eye-open-blink {
+  0% {
+    transform: scale(1.045, 0.055);
+    opacity: 0.25;
+  }
+  24% {
+    transform: scale(0.994, 1.016);
+    opacity: 1;
+  }
+  32% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  44% {
+    transform: scale(1.04, 0.048);
+    opacity: 0.96;
+  }
+  58% {
+    transform: scale(0.996, 1.012);
+    opacity: 1;
+  }
+  68% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1, 1);
+    opacity: 1;
+  }
+}
+
+@keyframes vdesk-remote-radiate-wave {
+  0% {
+    transform: scale(0.32);
+    opacity: 0;
+  }
+  16% {
+    transform: scale(0.68);
+    opacity: 0.52;
+  }
+  44% {
+    transform: scale(1.06);
+    opacity: 0.34;
+  }
+  74% {
+    transform: scale(1.18);
+    opacity: 0.1;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+@keyframes vdesk-remote-ribbon-flex-a {
+  0% {
+    transform: rotate(-1.8deg) scale(0.99);
+  }
+  26% {
+    transform: rotate(0deg) scale(1);
+  }
+  33% {
+    transform: rotate(0deg) scale(1);
+  }
+  44% {
+    transform: rotate(-2.4deg) scale(1.014, 0.985);
+  }
+  58% {
+    transform: rotate(0deg) scale(1);
+  }
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes vdesk-remote-ribbon-flex-b {
+  0% {
+    transform: rotate(1.8deg) scale(0.99);
+  }
+  26% {
+    transform: rotate(0deg) scale(1);
+  }
+  33% {
+    transform: rotate(0deg) scale(1);
+  }
+  44% {
+    transform: rotate(2.4deg) scale(1.014, 0.985);
+  }
+  58% {
+    transform: rotate(0deg) scale(1);
+  }
+  100% {
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes vdesk-remote-dot-signal {
+  0% {
+    transform: scale(0.82);
+    opacity: 0.7;
+  }
+  24% {
+    transform: scale(1.04);
+    opacity: 0.94;
+  }
+  33% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  45% {
+    transform: scale(1.48);
+    opacity: 1;
+  }
+  62% {
+    transform: scale(1);
+    opacity: 0.94;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.94;
+  }
+}
+
+@keyframes vdesk-remote-bloom-signal {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.55;
+  }
+  24% {
+    transform: scale(1.08);
+    opacity: 0.85;
+  }
+  33% {
+    transform: scale(1);
+    opacity: 0.8;
+  }
+  45% {
+    transform: scale(1.65);
+    opacity: 1;
+  }
+  64% {
+    transform: scale(1);
+    opacity: 0.84;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.84;
+  }
+}
+
+@keyframes vdesk-remote-specular-once {
+  0% {
+    transform: translateX(-340px);
+    opacity: 0;
+  }
+  18% {
+    transform: translateX(-250px);
+    opacity: 0.6;
+  }
+  56% {
+    transform: translateX(-20px);
+    opacity: 0.72;
+  }
+  88% {
+    transform: translateX(300px);
+    opacity: 0.4;
+  }
+  100% {
+    transform: translateX(360px);
+    opacity: 0;
+  }
+}
+
+@keyframes vdesk-remote-rest-dot-breath {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.88;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 1;
+  }
+}
+
+@keyframes vdesk-remote-rest-bloom-breath {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.76;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+.vdesk-remote-eye {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-eye-open-blink 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-radiate {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-radiate-wave 2.5s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-flex-a {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-ribbon-flex-a 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform;
+}
+
+.vdesk-remote-flex-b {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-ribbon-flex-b 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform;
+}
+
+.vdesk-remote-dot {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-dot-signal 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-bloom {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-bloom-signal 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-specular {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-specular-once 2.5s cubic-bezier(0.45, 0, 0.55, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-rest-dot {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-rest-dot-breath 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.vdesk-remote-rest-bloom {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: vdesk-remote-rest-bloom-breath 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}

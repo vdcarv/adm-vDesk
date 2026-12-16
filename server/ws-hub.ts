@@ -1,0 +1,1105 @@
+import crypto from 'crypto';
+import type { IncomingMessage } from 'http';
+import type { Server as HttpServer } from 'http';
+import { WebSocket, WebSocketServer } from 'ws';
+import type {
+  AdminUser,
+  BatchActionType,
+  FramePayload,
+  MachineRecord,
+  MachineStatus,
+  MonitorInfo,
+  QualityPreset,
+  RemoteInputEvent,
+} from '../shared/protocol.ts';
+import { verifyAdminToken, verifyAgentEnrollmentKey } from './auth.ts';
+import {
+  formatAccessCode,
+  getMachineByAccessCode,
+  getMachineById,
+  listMachines,
+  setMachineStatus,
+  upsertMachineFromAgent,
+} from './db.ts';
+
+interface PendingAgentConsent {
+  sessionId: string;
+  adminConnId: string;
+  monitorIndex: number;
+  quality: QualityPreset;
+}
+
+interface ConnectedAgent {
+  machineId: string;
+  machineIdBuf: Buffer;
+  socket: WebSocket;
+  ipAddress: string;
+  isAlive: boolean;
+  activeAdmins: Set<string>;
+  pendingConsents: Map<string, PendingAgentConsent>;
+  lastKeyframeReqAt: number;
+  lastCongestionSignalAt: number;
+  lastThumbnail: string | null;
+  lastThumbnailAt: string | null;
+}
+
+interface ConnectedAdmin {
+  connectionId: string;
+  admin: AdminUser;
+  socket: WebSocket;
+  ipAddress: string;
+  isAlive: boolean;
+  binaryFrames: boolean;
+  attachedSessions: Map<string, { startedAt: number; monitorIndex: number; quality: QualityPreset }>;
+  pendingConsents: Map<string, { sessionId: string; startedAt: number; monitorIndex: number; quality: QualityPreset }>;
+  needsKeyframe: Set<string>;
+}
+
+const agents = new Map<string, ConnectedAgent>();
+const admins = new Map<string, ConnectedAdmin>();
+const thumbnailCache = new Map<string, { dataUrl: string; updatedAt: string }>();
+const pendingAgentReconnects = new Map<
+  string,
+  {
+    activeAdmins: Set<string>;
+    pendingConsents: Map<string, PendingAgentConsent>;
+    lastThumbnail: string | null;
+    lastThumbnailAt: string | null;
+    timer: ReturnType<typeof setTimeout>;
+  }
+>();
+
+function getClientIp(req: IncomingMessage): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress?.replace('::ffff:', '') || '127.0.0.1';
+}
+
+function safeSend(socket: WebSocket, payload: unknown): void {
+  if (socket.readyState === WebSocket.OPEN) {
+    try {
+      socket.send(JSON.stringify(payload));
+    } catch {
+      // ignore send race on closing socket
+    }
+  }
+}
+
+function computeAllowDirty(agentConn: ConnectedAgent): boolean {
+  if (agentConn.activeAdmins.size === 0) return true;
+  for (const adminConnId of agentConn.activeAdmins) {
+    const adm = admins.get(adminConnId);
+    if (adm && !adm.binaryFrames) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function requestAgentKeyframe(agentConn: ConnectedAgent): void {
+  const now = Date.now();
+  if (now - agentConn.lastKeyframeReqAt < 500) return;
+  agentConn.lastKeyframeReqAt = now;
+  safeSend(agentConn.socket, { type: 'server:request_keyframe' });
+}
+
+function signalAgentCongestion(agentConn: ConnectedAgent, durationMs = 1200): void {
+  const now = Date.now();
+  if (now - agentConn.lastCongestionSignalAt < 400) return;
+  agentConn.lastCongestionSignalAt = now;
+  safeSend(agentConn.socket, { type: 'server:congestion', durationMs });
+}
+
+export function getEnrichedMachines(): MachineRecord[] {
+  const rows = listMachines();
+  return rows.map((m) => {
+    const conn = agents.get(m.id);
+    const thumb = thumbnailCache.get(m.id);
+    let activeAdminName: string | null = null;
+    if (conn && conn.activeAdmins.size > 0) {
+      const firstAdminConnId = Array.from(conn.activeAdmins)[0];
+      activeAdminName = admins.get(firstAdminConnId)?.admin.name || null;
+    }
+    const status: MachineStatus = conn
+      ? conn.activeAdmins.size > 0
+        ? 'in_session'
+        : 'online'
+      : 'offline';
+    return {
+      ...m,
+      status,
+      activeAdminName,
+      thumbnailDataUrl: thumb?.dataUrl || null,
+      thumbnailUpdatedAt: thumb?.updatedAt || null,
+    };
+  });
+}
+
+export function getEnrichedMachineByAccessCode(rawCodeOrId: string): MachineRecord | null {
+  const m = getMachineByAccessCode(rawCodeOrId);
+  if (!m) return null;
+  const conn = agents.get(m.id);
+  const thumb = thumbnailCache.get(m.id);
+  let activeAdminName: string | null = null;
+  if (conn && conn.activeAdmins.size > 0) {
+    const firstAdminConnId = Array.from(conn.activeAdmins)[0];
+    activeAdminName = admins.get(firstAdminConnId)?.admin.name || null;
+  }
+  const status: MachineStatus = conn
+    ? conn.activeAdmins.size > 0
+      ? 'in_session'
+      : 'online'
+    : 'offline';
+  return {
+    ...m,
+    status,
+    activeAdminName,
+    thumbnailDataUrl: thumb?.dataUrl || null,
+    thumbnailUpdatedAt: thumb?.updatedAt || null,
+  };
+}
+
+export function broadcastMachinesSnapshot(): void {
+  const snapshot = getEnrichedMachines();
+  for (const conn of admins.values()) {
+    safeSend(conn.socket, { type: 'machines:snapshot', machines: snapshot });
+  }
+}
+
+export function attachWebSocketHub(httpServer: HttpServer): void {
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: 32 * 1024 * 1024, // 32 MiB max for file transfers & HD frames
+  });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname !== '/ws/agent' && url.pathname !== '/ws/admin') {
+      return;
+    }
+
+    if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
+      socket.setNoDelay(true);
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (url.pathname === '/ws/agent') {
+        handleAgentConnection(ws, req);
+      } else {
+        handleAdminConnection(ws, req);
+      }
+    });
+  });
+
+  // Periodic heartbeat check + protocol ping/pong watchdog for half-open sockets
+  setInterval(() => {
+    for (const [id, agent] of agents.entries()) {
+      if (agent.socket.readyState !== WebSocket.OPEN) {
+        agents.delete(id);
+        if (!pendingAgentReconnects.has(id)) {
+          setMachineStatus(id, 'offline');
+          broadcastMachinesSnapshot();
+        }
+        continue;
+      }
+      if (!agent.isAlive) {
+        try {
+          agent.socket.terminate();
+        } catch {
+          agents.delete(id);
+          if (!pendingAgentReconnects.has(id)) {
+            setMachineStatus(id, 'offline');
+            broadcastMachinesSnapshot();
+          }
+        }
+        continue;
+      }
+      agent.isAlive = false;
+      try {
+        agent.socket.ping();
+      } catch {
+        // ignore
+      }
+    }
+    for (const [connId, admin] of admins.entries()) {
+      if (admin.socket.readyState !== WebSocket.OPEN) {
+        admins.delete(connId);
+        continue;
+      }
+      if (!admin.isAlive) {
+        try {
+          admin.socket.terminate();
+        } catch {
+          admins.delete(connId);
+        }
+        continue;
+      }
+      admin.isAlive = false;
+      try {
+        admin.socket.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 15000);
+}
+
+function forwardAgentReplyToAdmin(
+  agentConn: ConnectedAgent,
+  msg: Record<string, unknown>,
+  outType: string
+): void {
+  const targetAdminConnId = typeof msg.targetAdminId === 'string' ? msg.targetAdminId : '';
+  const payload = { ...msg, type: outType, machineId: agentConn.machineId };
+  if (targetAdminConnId) {
+    const adminConn = admins.get(targetAdminConnId);
+    if (adminConn && agentConn.activeAdmins.has(targetAdminConnId)) {
+      safeSend(adminConn.socket, payload);
+      return;
+    }
+  }
+  for (const adminConnId of agentConn.activeAdmins) {
+    const adminConn = admins.get(adminConnId);
+    if (adminConn) {
+      safeSend(adminConn.socket, payload);
+    }
+  }
+}
+
+function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
+  const ipAddress = getClientIp(req);
+  let authenticatedMachineId: string | null = null;
+
+  const authTimeout = setTimeout(() => {
+    if (!authenticatedMachineId) {
+      ws.close(4001, 'Agent authentication timeout');
+    }
+  }, 8000);
+
+  ws.on('pong', () => {
+    if (authenticatedMachineId) {
+      const conn = agents.get(authenticatedMachineId);
+      if (conn) conn.isAlive = true;
+    }
+  });
+
+  ws.on('message', (raw, isBinary) => {
+    if (authenticatedMachineId) {
+      const conn = agents.get(authenticatedMachineId);
+      if (conn) conn.isAlive = true;
+    }
+    if (isBinary && authenticatedMachineId) {
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+      if (
+        buf.length > 23 &&
+        buf[0] === 0x41 &&
+        buf[1] === 0x4c &&
+        buf[2] === 0x46 &&
+        (buf[3] === 0x31 || buf[3] === 0x32)
+      ) {
+        const isDelta = buf[3] === 0x32;
+        const headerLen = isDelta ? 39 : 23;
+        if (buf.length <= headerLen) return;
+
+        const agentConn = agents.get(authenticatedMachineId);
+        if (!agentConn || agentConn.activeAdmins.size === 0) return;
+
+        const inIdLen = buf.readUInt16LE(5);
+        const jpegOffset = headerLen + inIdLen;
+        if (jpegOffset >= buf.length) return;
+
+        const idBuf = agentConn.machineIdBuf;
+        const jpegLen = buf.length - jpegOffset;
+        const outBuf = Buffer.allocUnsafe(headerLen + idBuf.length + jpegLen);
+        outBuf[0] = 0x41;
+        outBuf[1] = 0x4c;
+        outBuf[2] = 0x46;
+        outBuf[3] = buf[3];
+        outBuf[4] = buf[4];
+        outBuf.writeUInt16LE(idBuf.length, 5);
+        buf.copy(outBuf, 7, 7, headerLen);
+        idBuf.copy(outBuf, headerLen);
+        buf.copy(outBuf, headerLen + idBuf.length, jpegOffset);
+
+        let lazyJsonPayload: string | null = null;
+        for (const adminConnId of agentConn.activeAdmins) {
+          const adminConn = admins.get(adminConnId);
+          if (!adminConn || adminConn.socket.readyState !== WebSocket.OPEN) continue;
+
+          const adminBuffered = adminConn.socket.bufferedAmount;
+          if (adminBuffered > 192 * 1024) {
+            signalAgentCongestion(agentConn, adminBuffered > 384 * 1024 ? 1600 : 1000);
+          }
+
+          if ((isDelta && adminBuffered > 384 * 1024) || (!isDelta && adminBuffered > 640 * 1024)) {
+            adminConn.needsKeyframe.add(authenticatedMachineId);
+            if (adminBuffered < 256 * 1024) {
+              requestAgentKeyframe(agentConn);
+            }
+            continue;
+          }
+
+          if (adminConn.binaryFrames) {
+            if (isDelta) {
+              if (adminConn.needsKeyframe.has(authenticatedMachineId)) {
+                if (adminBuffered < 192 * 1024) {
+                  requestAgentKeyframe(agentConn);
+                }
+                continue;
+              }
+              try {
+                adminConn.socket.send(outBuf, { binary: true });
+              } catch {
+                // ignore closing socket
+              }
+            } else {
+              adminConn.needsKeyframe.delete(authenticatedMachineId);
+              try {
+                adminConn.socket.send(outBuf, { binary: true });
+              } catch {
+                // ignore closing socket
+              }
+            }
+          } else {
+            if (isDelta) {
+              // Web UI expects full JPEG frames; switch agent to full frames & skip deltas
+              safeSend(agentConn.socket, { type: 'server:session_config', allowDirty: false });
+              requestAgentKeyframe(agentConn);
+              continue;
+            }
+            if (!lazyJsonPayload) {
+              const frame: FramePayload = {
+                machineId: authenticatedMachineId,
+                monitorIndex: buf[4],
+                width: buf.readUInt32LE(7),
+                height: buf.readUInt32LE(11),
+                dataUrl: `data:image/jpeg;base64,${buf.subarray(jpegOffset).toString('base64')}`,
+                timestamp: buf.readDoubleLE(15),
+              };
+              lazyJsonPayload = JSON.stringify({ type: 'session:frame', frame });
+            }
+            try {
+              adminConn.socket.send(lazyJsonPayload);
+            } catch {
+              // ignore closing socket
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (!authenticatedMachineId) {
+      if (msg.type !== 'agent:auth') {
+        ws.close(4003, 'Authentication required');
+        return;
+      }
+
+      const enrollmentKey = String(msg.enrollmentKey || '');
+      const envKeyRequired = Boolean(process.env.AGENT_ENROLLMENT_KEY?.trim());
+      const check = envKeyRequired
+        ? verifyAgentEnrollmentKey(enrollmentKey)
+        : { valid: true, groupName: 'Matriz — Administrativo' };
+
+      if (!check.valid) {
+        safeSend(ws, { type: 'server:auth_error', error: 'Estação não autorizada pelo servidor.' });
+        ws.close(4003, 'Unauthorized station');
+        return;
+      }
+
+      clearTimeout(authTimeout);
+      const machineId = String(msg.machineId || '').trim() || `wks-${crypto.randomUUID().slice(0, 8)}`;
+      const hostname = String(msg.hostname || 'ESTACAO-VDESK').slice(0, 80);
+      const monitors = Array.isArray(msg.monitors)
+        ? (msg.monitors as MonitorInfo[])
+        : [{ index: 0, name: 'Monitor 1', width: 1920, height: 1080, primary: true }];
+
+      authenticatedMachineId = machineId;
+
+      const previous = agents.get(machineId);
+      if (previous && previous.socket !== ws) {
+        try {
+          previous.socket.close(4000, 'Replaced by newer agent connection');
+        } catch {
+          // ignore
+        }
+      }
+
+      const pendingGrace = pendingAgentReconnects.get(machineId);
+      if (pendingGrace) {
+        clearTimeout(pendingGrace.timer);
+        pendingAgentReconnects.delete(machineId);
+      }
+
+      const existingAdmins = new Set<string>([
+        ...(previous?.activeAdmins ? Array.from(previous.activeAdmins) : []),
+        ...(pendingGrace?.activeAdmins ? Array.from(pendingGrace.activeAdmins) : []),
+      ]);
+      const newAgentConn: ConnectedAgent = {
+        machineId,
+        machineIdBuf: Buffer.from(machineId, 'utf8'),
+        socket: ws,
+        ipAddress,
+        isAlive: true,
+        activeAdmins: existingAdmins,
+        pendingConsents: pendingGrace?.pendingConsents || new Map(),
+        lastKeyframeReqAt: 0,
+        lastCongestionSignalAt: 0,
+        lastThumbnail: previous?.lastThumbnail || pendingGrace?.lastThumbnail || null,
+        lastThumbnailAt: previous?.lastThumbnailAt || pendingGrace?.lastThumbnailAt || null,
+      };
+      agents.set(machineId, newAgentConn);
+
+      const machine = upsertMachineFromAgent({
+        id: machineId,
+        preferredAccessCode: typeof msg.accessCode === 'string' ? msg.accessCode : undefined,
+        hostname,
+        groupName: typeof msg.groupName === 'string' && msg.groupName ? msg.groupName : check.groupName,
+        os: String(msg.os || 'Windows 11 Pro'),
+        arch: String(msg.arch || 'x64'),
+        ipAddress: String(msg.localIp || ipAddress),
+        windowsUser: String(msg.windowsUser || 'usuario.estacao'),
+        agentVersion: String(msg.agentVersion || '1.1.0'),
+        monitors,
+        status: existingAdmins.size > 0 ? 'in_session' : 'online',
+        locked: Boolean(msg.locked),
+      });
+
+      safeSend(ws, {
+        type: 'server:auth_ok',
+        machineId: machine.id,
+        accessCode: machine.accessCode,
+        unattendedMode: true,
+        requireUserConsent: machine.requireConsent,
+      });
+
+      if (existingAdmins.size > 0) {
+        let resumeMonitorIndex = 0;
+        let resumeQuality: QualityPreset = 'balanced';
+        for (const adminConnId of existingAdmins) {
+          const adm = admins.get(adminConnId);
+          adm?.needsKeyframe.add(machineId);
+          const existingSession = adm?.attachedSessions.get(machineId);
+          if (existingSession) {
+            resumeMonitorIndex = existingSession.monitorIndex;
+            resumeQuality = existingSession.quality;
+          }
+        }
+        safeSend(ws, {
+          type: 'server:session_attach',
+          monitorIndex: resumeMonitorIndex,
+          quality: resumeQuality,
+          allowDirty: computeAllowDirty(newAgentConn),
+          requireConsent: false,
+        });
+      }
+
+      broadcastMachinesSnapshot();
+      return;
+    }
+
+    const agentConn = agents.get(authenticatedMachineId);
+    if (!agentConn) return;
+
+    switch (msg.type) {
+      case 'agent:heartbeat': {
+        const monitors = Array.isArray(msg.monitors) ? (msg.monitors as MonitorInfo[]) : undefined;
+        const current = getMachineById(authenticatedMachineId);
+        if (current) {
+          upsertMachineFromAgent({
+            id: current.id,
+            hostname: String(msg.hostname || current.hostname),
+            os: String(msg.os || current.os),
+            arch: String(msg.arch || current.arch),
+            ipAddress: String(msg.localIp || current.ipAddress),
+            windowsUser: String(msg.windowsUser ?? current.windowsUser),
+            agentVersion: String(msg.agentVersion || current.agentVersion),
+            monitors: monitors || current.monitors,
+            status: agentConn.activeAdmins.size > 0 ? 'in_session' : 'online',
+            locked: typeof msg.locked === 'boolean' ? msg.locked : current.locked,
+          });
+          broadcastMachinesSnapshot();
+        }
+        break;
+      }
+
+      case 'agent:session_consent': {
+        const sessionId = String(msg.sessionId || '');
+        const pending = agentConn.pendingConsents.get(sessionId);
+        if (!pending) break;
+        agentConn.pendingConsents.delete(sessionId);
+
+        const adminConn = admins.get(pending.adminConnId);
+        if (!adminConn) {
+          if (agentConn.activeAdmins.size === 0 && agentConn.pendingConsents.size === 0) {
+            safeSend(agentConn.socket, { type: 'server:session_detach' });
+          }
+          break;
+        }
+        adminConn.pendingConsents.delete(authenticatedMachineId);
+
+        const accepted = Boolean(msg.accepted);
+        if (accepted) {
+          if (adminConn.socket.readyState !== WebSocket.OPEN) {
+            if (agentConn.activeAdmins.size === 0 && agentConn.pendingConsents.size === 0) {
+              safeSend(agentConn.socket, { type: 'server:session_detach' });
+            }
+            break;
+          }
+
+          adminConn.attachedSessions.set(authenticatedMachineId, {
+            startedAt: Date.now(),
+            monitorIndex: pending.monitorIndex,
+            quality: pending.quality,
+          });
+          adminConn.needsKeyframe.delete(authenticatedMachineId);
+          agentConn.activeAdmins.add(adminConn.connectionId);
+          setMachineStatus(authenticatedMachineId, 'in_session');
+
+          const allowDirty = computeAllowDirty(agentConn);
+          if (!allowDirty) {
+            safeSend(agentConn.socket, {
+              type: 'server:session_config',
+              allowDirty: false,
+            });
+          }
+
+          broadcastMachinesSnapshot();
+          safeSend(adminConn.socket, {
+            type: 'session:started',
+            machineId: authenticatedMachineId,
+            monitorIndex: pending.monitorIndex,
+            quality: pending.quality,
+          });
+        } else {
+          const reason =
+            typeof msg.reason === 'string' && msg.reason
+              ? msg.reason
+              : 'O usuário recusou a solicitação de acesso remoto.';
+          safeSend(adminConn.socket, {
+            type: 'session:error',
+            machineId: authenticatedMachineId,
+            error: reason,
+          });
+        }
+        break;
+      }
+
+      case 'agent:thumbnail': {
+        const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+        if (dataUrl.startsWith('data:image/')) {
+          const updatedAt = new Date().toISOString();
+          agentConn.lastThumbnail = dataUrl;
+          agentConn.lastThumbnailAt = updatedAt;
+          thumbnailCache.set(authenticatedMachineId, { dataUrl, updatedAt });
+          for (const adminConn of admins.values()) {
+            safeSend(adminConn.socket, {
+              type: 'machine:thumbnail',
+              machineId: authenticatedMachineId,
+              dataUrl,
+              updatedAt,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'agent:frame': {
+        const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+        if (!dataUrl.startsWith('data:image/')) return;
+        const frame: FramePayload = {
+          machineId: authenticatedMachineId,
+          monitorIndex: Number(msg.monitorIndex || 0),
+          width: Number(msg.width || 1280),
+          height: Number(msg.height || 720),
+          dataUrl,
+          timestamp: Number(msg.timestamp || Date.now()),
+          fps: typeof msg.fps === 'number' ? msg.fps : undefined,
+        };
+        const jsonOut = JSON.stringify({ type: 'session:frame', frame });
+        for (const adminConnId of agentConn.activeAdmins) {
+          const adminConn = admins.get(adminConnId);
+          if (adminConn && adminConn.socket.readyState === WebSocket.OPEN) {
+            if (adminConn.socket.bufferedAmount > 512 * 1024) continue;
+            try {
+              adminConn.socket.send(jsonOut);
+            } catch {
+              // ignore closing socket
+            }
+          }
+        }
+        break;
+      }
+
+      case 'agent:clipboard': {
+        const text = typeof msg.text === 'string' ? msg.text : '';
+        for (const adminConnId of agentConn.activeAdmins) {
+          const adminConn = admins.get(adminConnId);
+          if (adminConn) {
+            safeSend(adminConn.socket, {
+              type: 'session:clipboard',
+              machineId: authenticatedMachineId,
+              text,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'agent:fs_list_result':
+        forwardAgentReplyToAdmin(agentConn, msg, 'session:fs_list_result');
+        break;
+
+      case 'agent:fs_download_result':
+        forwardAgentReplyToAdmin(agentConn, msg, 'session:fs_download_result');
+        break;
+
+      case 'agent:fs_action_result':
+        forwardAgentReplyToAdmin(agentConn, msg, 'session:fs_action_result');
+        break;
+
+      case 'agent:exec_result':
+        forwardAgentReplyToAdmin(agentConn, msg, 'session:exec_result');
+        break;
+
+      case 'agent:processes_result':
+        forwardAgentReplyToAdmin(agentConn, msg, 'session:processes_result');
+        break;
+
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', (code) => {
+    clearTimeout(authTimeout);
+    if (!authenticatedMachineId) return;
+    const machineId = authenticatedMachineId;
+    const current = agents.get(machineId);
+    if (current && current.socket === ws) {
+      agents.delete(machineId);
+      const shouldGraceHold =
+        code !== 4000 && (current.activeAdmins.size > 0 || current.pendingConsents.size > 0);
+      if (shouldGraceHold) {
+        const prevTimer = pendingAgentReconnects.get(machineId);
+        if (prevTimer) clearTimeout(prevTimer.timer);
+        const timer = setTimeout(() => {
+          const held = pendingAgentReconnects.get(machineId);
+          if (!held) return;
+          pendingAgentReconnects.delete(machineId);
+          if (agents.has(machineId)) return;
+          for (const adminConnId of held.activeAdmins) {
+            const adminConn = admins.get(adminConnId);
+            if (adminConn) {
+              adminConn.attachedSessions.delete(machineId);
+              adminConn.needsKeyframe.delete(machineId);
+              safeSend(adminConn.socket, {
+                type: 'session:ended',
+                machineId,
+                reason: 'A estação remota desconectou-se.',
+              });
+            }
+          }
+          for (const pending of held.pendingConsents.values()) {
+            const adminConn = admins.get(pending.adminConnId);
+            if (adminConn) {
+              adminConn.pendingConsents.delete(machineId);
+              safeSend(adminConn.socket, {
+                type: 'session:error',
+                machineId,
+                error: 'A estação remota desconectou-se antes de responder à solicitação.',
+              });
+            }
+          }
+          setMachineStatus(machineId, 'offline');
+          broadcastMachinesSnapshot();
+        }, 3500);
+        pendingAgentReconnects.set(machineId, {
+          activeAdmins: new Set(current.activeAdmins),
+          pendingConsents: new Map(current.pendingConsents),
+          lastThumbnail: current.lastThumbnail,
+          lastThumbnailAt: current.lastThumbnailAt,
+          timer,
+        });
+        return;
+      }
+
+      for (const adminConnId of current.activeAdmins) {
+        const adminConn = admins.get(adminConnId);
+        if (adminConn) {
+          adminConn.attachedSessions.delete(machineId);
+          adminConn.needsKeyframe.delete(machineId);
+          safeSend(adminConn.socket, {
+            type: 'session:ended',
+            machineId,
+            reason: 'A estação remota desconectou-se.',
+          });
+        }
+      }
+      for (const pending of current.pendingConsents.values()) {
+        const adminConn = admins.get(pending.adminConnId);
+        if (adminConn) {
+          adminConn.pendingConsents.delete(machineId);
+          safeSend(adminConn.socket, {
+            type: 'session:error',
+            machineId,
+            error: 'A estação remota desconectou-se antes de responder à solicitação.',
+          });
+        }
+      }
+      setMachineStatus(machineId, 'offline');
+      broadcastMachinesSnapshot();
+    }
+  });
+}
+
+function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
+  const ipAddress = getClientIp(req);
+  const connectionId = `adm-ws-${crypto.randomUUID()}`;
+  let adminConn: ConnectedAdmin | null = null;
+
+  const authTimeout = setTimeout(() => {
+    if (!adminConn) {
+      ws.close(4001, 'Admin authentication timeout');
+    }
+  }, 8000);
+
+  ws.on('pong', () => {
+    if (adminConn) adminConn.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    if (adminConn) adminConn.isAlive = true;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (!adminConn) {
+      if (msg.type !== 'admin:auth') {
+        ws.close(4003, 'Admin authentication required');
+        return;
+      }
+      const token = typeof msg.token === 'string' ? msg.token : '';
+      const verified = verifyAdminToken(token);
+      if (!verified || verified.role !== 'admin') {
+        safeSend(ws, { type: 'server:auth_error', error: 'Permissão negada. Apenas Administradores de TI.' });
+        ws.close(4003, 'Forbidden');
+        return;
+      }
+
+      clearTimeout(authTimeout);
+      adminConn = {
+        connectionId,
+        admin: verified,
+        socket: ws,
+        ipAddress,
+        isAlive: true,
+        binaryFrames: Boolean(msg.binaryFrames),
+        attachedSessions: new Map(),
+        pendingConsents: new Map(),
+        needsKeyframe: new Set(),
+      };
+      admins.set(connectionId, adminConn);
+      safeSend(ws, {
+        type: 'server:auth_ok',
+        admin: verified,
+        machines: getEnrichedMachines(),
+      });
+      return;
+    }
+
+    switch (msg.type) {
+      case 'admin:session_start': {
+        const requestedTarget = String(msg.accessCode || msg.machineId || '').trim();
+        const machine = getMachineByAccessCode(requestedTarget);
+        const machineId = machine ? machine.id : String(msg.machineId || '').trim();
+        const existingSess = adminConn.attachedSessions.get(machineId);
+        const monitorIndex =
+          typeof msg.monitorIndex === 'number'
+            ? msg.monitorIndex
+            : existingSess
+              ? existingSess.monitorIndex
+              : 0;
+        const quality = (['low', 'balanced', 'high'].includes(String(msg.quality))
+          ? String(msg.quality)
+          : existingSess
+            ? existingSess.quality
+            : 'balanced') as QualityPreset;
+
+        const agentConn = machineId ? agents.get(machineId) : undefined;
+        if (!machine) {
+          safeSend(ws, {
+            type: 'session:error',
+            machineId,
+            error: 'ID de acesso não encontrado. Confira os 9 dígitos exibidos na estação.',
+          });
+          return;
+        }
+        if (!agentConn) {
+          safeSend(ws, {
+            type: 'session:error',
+            machineId,
+            error: `Estação ${machine.accessCode ? `${formatAccessCode(machine.accessCode)} · ` : ''}${machine.hostname} está offline no momento.`,
+          });
+          return;
+        }
+
+        const alreadyAttached = adminConn.attachedSessions.has(machineId);
+        const requestedConsent =
+          typeof msg.requireConsent === 'boolean'
+            ? msg.requireConsent || machine.requireConsent
+            : machine.requireConsent;
+        const mustAskConsent = !alreadyAttached && agentConn.activeAdmins.size === 0 && requestedConsent;
+
+        if (mustAskConsent) {
+          // Cancel previous pending request from this admin if re-initiating
+          const existingPending = adminConn.pendingConsents.get(machineId);
+          if (existingPending) {
+            agentConn.pendingConsents.delete(existingPending.sessionId);
+            adminConn.pendingConsents.delete(machineId);
+          }
+
+          const sessionId = crypto.randomUUID();
+          agentConn.pendingConsents.set(sessionId, {
+            sessionId,
+            adminConnId: connectionId,
+            monitorIndex,
+            quality,
+          });
+          adminConn.pendingConsents.set(machineId, {
+            sessionId,
+            startedAt: Date.now(),
+            monitorIndex,
+            quality,
+          });
+
+          safeSend(ws, {
+            type: 'session:consent_pending',
+            machineId,
+            adminName: adminConn.admin.name,
+          });
+          safeSend(agentConn.socket, {
+            type: 'server:session_attach',
+            sessionId,
+            monitorIndex,
+            quality,
+            allowDirty: computeAllowDirty(agentConn) && adminConn.binaryFrames,
+            adminName: adminConn.admin.name,
+            requireConsent: true,
+          });
+          break;
+        }
+
+        adminConn.attachedSessions.set(machineId, {
+          startedAt: Date.now(),
+          monitorIndex,
+          quality,
+        });
+        adminConn.needsKeyframe.delete(machineId);
+        agentConn.activeAdmins.add(connectionId);
+        setMachineStatus(machineId, 'in_session');
+
+        safeSend(agentConn.socket, {
+          type: 'server:session_attach',
+          monitorIndex,
+          quality,
+          allowDirty: computeAllowDirty(agentConn),
+          adminName: adminConn.admin.name,
+          requireConsent: false,
+        });
+
+        broadcastMachinesSnapshot();
+        safeSend(ws, {
+          type: 'session:started',
+          machineId,
+          accessCode: machine.accessCode,
+          monitorIndex,
+          quality,
+        });
+        break;
+      }
+
+      case 'admin:session_end': {
+        const machineId = String(msg.machineId || '');
+        detachAdminFromMachine(adminConn, machineId);
+        break;
+      }
+
+      case 'admin:session_config': {
+        const machineId = String(msg.machineId || '');
+        const session = adminConn.attachedSessions.get(machineId);
+        if (!session) return;
+
+        if (typeof msg.monitorIndex === 'number') session.monitorIndex = msg.monitorIndex;
+        if (typeof msg.quality === 'string' && ['low', 'balanced', 'high'].includes(msg.quality)) {
+          session.quality = msg.quality as QualityPreset;
+        }
+
+        const agentConn = agents.get(machineId);
+        if (!agentConn) return;
+
+        safeSend(agentConn.socket, {
+          type: 'server:session_config',
+          monitorIndex: session.monitorIndex,
+          quality: session.quality,
+          allowDirty: computeAllowDirty(agentConn),
+        });
+        break;
+      }
+
+      case 'admin:request_keyframe': {
+        const machineId = String(msg.machineId || '');
+        if (!adminConn.attachedSessions.has(machineId)) return;
+        const agentConn = agents.get(machineId);
+        if (agentConn) {
+          requestAgentKeyframe(agentConn);
+        }
+        break;
+      }
+
+      case 'admin:ping': {
+        safeSend(ws, { type: 'server:pong' });
+        break;
+      }
+
+      case 'admin:frame_ack': {
+        const machineId = String(msg.machineId || '');
+        if (!adminConn.attachedSessions.has(machineId)) return;
+        const agentConn = agents.get(machineId);
+        if (agentConn) {
+          const congested =
+            Boolean(msg.congested) ||
+            ws.bufferedAmount > 192 * 1024 ||
+            agentConn.socket.bufferedAmount > 192 * 1024;
+          safeSend(agentConn.socket, { type: 'server:frame_ack', ts: msg.ts || 0, congested });
+        }
+        break;
+      }
+
+      case 'admin:input': {
+        const machineId = String(msg.machineId || '');
+        if (!adminConn.attachedSessions.has(machineId)) return;
+        const agentConn = agents.get(machineId);
+        if (!agentConn) return;
+        const event = msg.event as RemoteInputEvent;
+        if (!event || typeof event !== 'object') return;
+
+        safeSend(agentConn.socket, { type: 'server:input', event });
+        if (event.type === 'special_key' && event.combo === 'win_l') {
+          setMachineStatus(machineId, 'in_session', true);
+          broadcastMachinesSnapshot();
+        }
+        break;
+      }
+
+      case 'admin:fs_list':
+      case 'admin:fs_download':
+      case 'admin:fs_upload':
+      case 'admin:fs_delete':
+      case 'admin:fs_mkdir':
+      case 'admin:fs_open':
+      case 'admin:exec':
+      case 'admin:processes_list':
+      case 'admin:process_kill': {
+        const machineId = String(msg.machineId || '');
+        if (!adminConn.attachedSessions.has(machineId)) return;
+        const agentConn = agents.get(machineId);
+        if (!agentConn) return;
+        const serverType = msg.type.replace('admin:', 'server:');
+        safeSend(agentConn.socket, {
+          ...msg,
+          type: serverType,
+          targetAdminId: connectionId,
+        });
+        break;
+      }
+
+      case 'admin:batch_action': {
+        const machineIds = Array.isArray(msg.machineIds) ? msg.machineIds.map(String) : [];
+        const action = String(msg.action || '') as BatchActionType;
+        const message = typeof msg.message === 'string' ? msg.message.slice(0, 400) : '';
+
+        for (const machineId of machineIds) {
+          const agentConn = agents.get(machineId);
+          const machine = getMachineById(machineId);
+          if (!agentConn || !machine) continue;
+
+          if (action === 'lock') {
+            setMachineStatus(machineId, agentConn.activeAdmins.size > 0 ? 'in_session' : 'online', true);
+          } else if (action === 'unlock') {
+            setMachineStatus(machineId, agentConn.activeAdmins.size > 0 ? 'in_session' : 'online', false);
+          }
+
+          safeSend(agentConn.socket, {
+            type: 'server:command',
+            action,
+            message,
+            adminName: adminConn.admin.name,
+          });
+        }
+        broadcastMachinesSnapshot();
+        break;
+      }
+
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    clearTimeout(authTimeout);
+    if (!adminConn) return;
+    const machineIds = new Set<string>([
+      ...Array.from(adminConn.attachedSessions.keys()),
+      ...Array.from(adminConn.pendingConsents.keys()),
+    ]);
+    for (const machineId of machineIds) {
+      detachAdminFromMachine(adminConn, machineId);
+    }
+    admins.delete(connectionId);
+  });
+}
+
+function detachAdminFromMachine(adminConn: ConnectedAdmin, machineId: string): void {
+  const session = adminConn.attachedSessions.get(machineId);
+  const pending = adminConn.pendingConsents.get(machineId);
+  if (!session && !pending) return;
+
+  adminConn.attachedSessions.delete(machineId);
+  adminConn.pendingConsents.delete(machineId);
+  adminConn.needsKeyframe.delete(machineId);
+
+  const agentConn = agents.get(machineId);
+
+  if (agentConn) {
+    agentConn.activeAdmins.delete(adminConn.connectionId);
+    if (pending) {
+      agentConn.pendingConsents.delete(pending.sessionId);
+    }
+
+    if (agentConn.activeAdmins.size === 0 && agentConn.pendingConsents.size === 0) {
+      safeSend(agentConn.socket, { type: 'server:session_detach' });
+      setMachineStatus(machineId, 'online');
+    } else if (agentConn.activeAdmins.size > 0) {
+      safeSend(agentConn.socket, {
+        type: 'server:session_config',
+        allowDirty: computeAllowDirty(agentConn),
+      });
+    }
+  }
+
+  broadcastMachinesSnapshot();
+}

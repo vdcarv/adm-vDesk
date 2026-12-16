@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-installer
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+.git

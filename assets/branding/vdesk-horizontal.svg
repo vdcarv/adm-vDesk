@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 156" width="520" height="156" role="img" aria-label="vDesk Acesso Remoto">
+  <defs>
+    <clipPath id="vdh-top-weave">
+      <path d="M 0 0 L 512 0 L 512 256 L 0 256 Z" />
+    </clipPath>
+    <clipPath id="vdh-bot-weave">
+      <path d="M 0 256 L 512 256 L 512 512 L 0 512 Z" />
+    </clipPath>
+    <filter id="vdh-soft-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="5" />
+    </filter>
+    <linearGradient id="vdh-rib-a" x1="8%" y1="22%" x2="88%" y2="82%">
+      <stop offset="0%" stop-color="#09562F" />
+      <stop offset="28%" stop-color="#129E52" />
+      <stop offset="60%" stop-color="#2BE37A" />
+      <stop offset="86%" stop-color="#0E7C42" />
+      <stop offset="100%" stop-color="#074424" />
+    </linearGradient>
+    <linearGradient id="vdh-rib-b" x1="92%" y1="78%" x2="12%" y2="18%">
+      <stop offset="0%" stop-color="#074424" />
+      <stop offset="25%" stop-color="#0F8245" />
+      <stop offset="56%" stop-color="#35F087" />
+      <stop offset="82%" stop-color="#16B55D" />
+      <stop offset="100%" stop-color="#0A5E32" />
+    </linearGradient>
+    <radialGradient id="vdh-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1CFF89" stop-opacity="0.62" />
+      <stop offset="42%" stop-color="#0CD468" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#043D1D" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="vdh-inner-halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6BFFB4" stop-opacity="0.88" />
+      <stop offset="55%" stop-color="#12DE72" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#12DE72" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="vdh-pupil" cx="44%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#F0FFF7" />
+      <stop offset="45%" stop-color="#6BFFB2" />
+      <stop offset="100%" stop-color="#09B858" />
+    </radialGradient>
+    <linearGradient id="vdh-v-text" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4ADE80" />
+      <stop offset="55%" stop-color="#10B981" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(4, 12) scale(0.26)">
+    <path d="M 36 256 C 102 344 178 382 256 382 C 324 382 368 328 368 256 C 368 188 320 144 256 144 L 222 164 C 162 168 96 196 36 256 Z M 96 256 C 142 302 198 326 256 326 A 70 70 0 0 0 256 186 C 202 186 146 210 96 256 Z" fill="url(#vdh-rib-a)" fill-rule="evenodd" />
+    <path d="M 36 256 C 102 344 178 382 256 382 C 324 382 368 328 368 256 C 368 188 320 144 256 144 L 222 164 C 162 168 96 196 36 256 Z M 96 256 C 142 302 198 326 256 326 A 70 70 0 0 0 256 186 C 202 186 146 210 96 256 Z" transform="rotate(180 256 256)" fill="none" stroke="#010E07" stroke-opacity="0.65" stroke-width="18" filter="url(#vdh-soft-shadow)" clip-path="url(#vdh-top-weave)" />
+    <path d="M 36 256 C 102 344 178 382 256 382 C 324 382 368 328 368 256 C 368 188 320 144 256 144 L 222 164 C 162 168 96 196 36 256 Z M 96 256 C 142 302 198 326 256 326 A 70 70 0 0 0 256 186 C 202 186 146 210 96 256 Z" transform="rotate(180 256 256)" fill="url(#vdh-rib-b)" fill-rule="evenodd" />
+    <g clip-path="url(#vdh-bot-weave)">
+      <path d="M 36 256 C 102 344 178 382 256 382 C 324 382 368 328 368 256 C 368 188 320 144 256 144 L 222 164 C 162 168 96 196 36 256 Z M 96 256 C 142 302 198 326 256 326 A 70 70 0 0 0 256 186 C 202 186 146 210 96 256 Z" fill="none" stroke="#010E07" stroke-opacity="0.65" stroke-width="18" filter="url(#vdh-soft-shadow)" />
+      <path d="M 36 256 C 102 344 178 382 256 382 C 324 382 368 328 368 256 C 368 188 320 144 256 144 L 222 164 C 162 168 96 196 36 256 Z M 96 256 C 142 302 198 326 256 326 A 70 70 0 0 0 256 186 C 202 186 146 210 96 256 Z" fill="url(#vdh-rib-a)" fill-rule="evenodd" />
+    </g>
+    <circle cx="256" cy="256" r="68" fill="url(#vdh-glow)" />
+    <circle cx="256" cy="256" r="24" fill="url(#vdh-inner-halo)" />
+    <circle cx="256" cy="256" r="11.5" fill="url(#vdh-pupil)" />
+  </g>
+  <text x="154" y="92" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-weight="800" font-size="74" letter-spacing="-1.5">
+    <tspan fill="url(#vdh-v-text)">v</tspan><tspan fill="#F4F5F7">Desk</tspan>
+  </text>
+  <text x="157" y="124" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-weight="600" font-size="19" letter-spacing="4.2" fill="#9CA3AF">
+    ACESSO REMOTO
+  </text>
+</svg>

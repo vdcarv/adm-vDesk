@@ -1,0 +1,3 @@
+{$VDESK_DOMAIN:localhost} {
+	reverse_proxy vdesk:3000
+}

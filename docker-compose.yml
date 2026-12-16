@@ -1,0 +1,34 @@
+services:
+  vdesk:
+    build: .
+    container_name: vdesk-server
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      VDESK_DATA_DIR: /app/data
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      APP_URL: https://${VDESK_DOMAIN:-localhost}
+    volumes:
+      - vdesk_data:/app/data
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: vdesk-proxy
+    restart: unless-stopped
+    depends_on:
+      - vdesk
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      VDESK_DOMAIN: ${VDESK_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  vdesk_data:
+  caddy_data:
+  caddy_config:
