@@ -300,7 +300,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
 
             lastFrameAtRef.current = Date.now();
             setHasVideoFrame((prev) => (prev ? prev : true));
-            onFrameAck?.(machine.id, pkt.timestamp, frameQueueRef.current.length >= 2);
+            onFrameAck?.(machine.id, pkt.timestamp, frameQueueRef.current.length >= 4);
 
             const now = Date.now();
             if (now - lastLatencyUiAtRef.current >= 500 && pkt.timestamp > 0) {
@@ -501,7 +501,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!inputEnabled) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 20) return;
+    if (now - lastMoveSentRef.current < 36) return;
     lastMoveSentRef.current = now;
     const { x, y } = getNormalizedCoords(e);
     onSendInput({ type: 'mousemove', x, y, monitorIndex: monitorIndexRef.current });

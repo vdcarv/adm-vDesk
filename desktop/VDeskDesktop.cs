@@ -1921,7 +1921,7 @@ namespace VDeskDesktopApp
                             return;
                         }
                         item = pendingFrames.Dequeue();
-                        queueCongested = (pendingFrames.Count >= 2);
+                        queueCongested = (pendingFrames.Count >= 4);
                     }
 
                     byte[] jpeg = null;

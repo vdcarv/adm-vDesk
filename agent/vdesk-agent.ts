@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.3.5';
+const AGENT_VERSION = '1.3.6';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -5398,6 +5398,7 @@ async function startSilentAgent(): Promise<void> {
     let inFlightFrames = 0;
     const frameSentTimes: number[] = [];
     let smoothedRttMs = 45;
+    let baselineRttMs: number | null = null;
     let serverCongestedUntil = 0;
     let effectiveCongestion = 0;
     let congestionHoldUntil = 0;
@@ -5417,6 +5418,7 @@ async function startSilentAgent(): Promise<void> {
       activeStream = false;
       inFlightFrames = 0;
       frameSentTimes.length = 0;
+      baselineRttMs = null;
       serverCongestedUntil = 0;
       effectiveCongestion = 0;
       congestionHoldUntil = 0;
@@ -5481,24 +5483,41 @@ async function startSilentAgent(): Promise<void> {
 
     const getCongestionLevel = (): number => {
       const now = Date.now();
+      const baseFloor = Math.max(30, baselineRttMs ?? smoothedRttMs);
+      const rttBloatMs = Math.max(0, smoothedRttMs - baseFloor);
       let instant = 0;
-      if (ws.bufferedAmount > 256 * 1024 || smoothedRttMs > 420) {
+      if (ws.bufferedAmount > 256 * 1024 || rttBloatMs > 320 || smoothedRttMs > 950) {
         instant = 2;
-      } else if (ws.bufferedAmount > 96 * 1024 || now < serverCongestedUntil || smoothedRttMs > 220) {
+      } else if (
+        ws.bufferedAmount > 96 * 1024 ||
+        now < serverCongestedUntil ||
+        rttBloatMs > 160 ||
+        smoothedRttMs > 600
+      ) {
         instant = 1;
       }
       if (instant >= effectiveCongestion) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 4000;
+          congestionHoldUntil = now + 3000;
         }
       } else if (now >= congestionHoldUntil) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 2500;
+          congestionHoldUntil = now + 2000;
         }
       }
       return effectiveCongestion;
+    };
+
+    const getMaxInFlight = (curCongestion: number): number => {
+      if (curCongestion >= 2 || ws.bufferedAmount > 128 * 1024) return 1;
+      if (curCongestion === 1 || ws.bufferedAmount > 64 * 1024) {
+        return smoothedRttMs >= 160 ? 2 : 1;
+      }
+      if (smoothedRttMs >= 220) return 4;
+      if (smoothedRttMs >= 110) return 3;
+      return 2;
     };
 
     let nextScheduledAt = 0;
@@ -5519,15 +5538,15 @@ async function startSilentAgent(): Promise<void> {
         nextScheduledAt = 0;
         if (!activeStream || ws.readyState !== WebSocket.OPEN || streamBusy) return;
 
-        // Zero-bufferbloat pacing: keep <= 2 frames on fast LAN, <= 1 frame over WAN / Cloudflare Tunnel
+        // Bandwidth-delay-product pacing: pipeline frames across high-RTT cloud relays without bufferbloat
         const now = Date.now();
         const curCongestion = getCongestionLevel();
         if (ws.bufferedAmount > 384 * 1024) {
           scheduleNextFrame(40);
           return;
         }
-        const maxInFlight = smoothedRttMs < 160 && curCongestion === 0 && ws.bufferedAmount < 64 * 1024 ? 2 : 1;
-        const staleTimeoutMs = Math.min(1800, Math.max(450, smoothedRttMs * 3.5));
+        const maxInFlight = getMaxInFlight(curCongestion);
+        const staleTimeoutMs = Math.min(2200, Math.max(600, smoothedRttMs * 3.5));
         if (inFlightFrames >= maxInFlight) {
           if (now - lastFrameSentAt < staleTimeoutMs) {
             scheduleNextFrame(12);
@@ -5809,6 +5828,7 @@ async function startSilentAgent(): Promise<void> {
               if (accepted) {
                 inFlightFrames = 0;
                 frameSentTimes.length = 0;
+                baselineRttMs = null;
                 forceNextKeyFrame = true;
                 loggedFirstFrameThisAttach = false;
                 loggedFirstInputThisAttach = false;
@@ -5823,6 +5843,7 @@ async function startSilentAgent(): Promise<void> {
             stopConsentPrompt();
             inFlightFrames = 0;
             frameSentTimes.length = 0;
+            baselineRttMs = null;
             forceNextKeyFrame = true;
             loggedFirstFrameThisAttach = false;
             loggedFirstInputThisAttach = false;
@@ -5881,9 +5902,9 @@ async function startSilentAgent(): Promise<void> {
 
         case 'server:frame_ack': {
           const ackTs = typeof msg.ts === 'number' ? msg.ts : 0;
+          let rttSample: number | null = null;
           if (ackTs > 1e12) {
-            const sample = Math.max(2, Math.min(2000, Date.now() - ackTs));
-            smoothedRttMs = Math.round(smoothedRttMs * 0.7 + sample * 0.3);
+            rttSample = Math.max(2, Math.min(2500, Date.now() - ackTs));
             while (frameSentTimes.length > 0 && frameSentTimes[0] <= ackTs) {
               frameSentTimes.shift();
             }
@@ -5892,17 +5913,29 @@ async function startSilentAgent(): Promise<void> {
             if (inFlightFrames > 0) inFlightFrames--;
             const sentAt = frameSentTimes.shift();
             if (typeof sentAt === 'number') {
-              const sample = Math.max(2, Math.min(2000, Date.now() - sentAt));
-              smoothedRttMs = Math.round(smoothedRttMs * 0.7 + sample * 0.3);
+              rttSample = Math.max(2, Math.min(2500, Date.now() - sentAt));
+            }
+          }
+          if (rttSample !== null) {
+            if (baselineRttMs === null) {
+              baselineRttMs = rttSample;
+              smoothedRttMs = rttSample;
+            } else {
+              baselineRttMs =
+                rttSample < baselineRttMs
+                  ? baselineRttMs * 0.65 + rttSample * 0.35
+                  : Math.min(600, baselineRttMs + 0.4);
+              smoothedRttMs = Math.round(smoothedRttMs * 0.72 + rttSample * 0.28);
             }
           }
           if (msg.congested === true) {
             serverCongestedUntil = Math.max(serverCongestedUntil, Date.now() + 900);
           }
-          if (activeStream && !streamBusy && !streamTimer && inFlightFrames < 2) {
+          const curCongestion = getCongestionLevel();
+          if (activeStream && !streamBusy && !streamTimer && inFlightFrames < getMaxInFlight(curCongestion)) {
             const elapsed = Date.now() - lastFrameSentAt;
             const mon = monitors[activeMonitorIndex] || monitors[0];
-            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, getCongestionLevel());
+            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion);
             const remaining = Math.max(0, minIntervalMs - elapsed);
             scheduleNextFrame(remaining);
           }
@@ -5937,7 +5970,7 @@ async function startSilentAgent(): Promise<void> {
             if (
               activeStream &&
               !streamBusy &&
-              inFlightFrames === 0 &&
+              inFlightFrames < getMaxInFlight(getCongestionLevel()) &&
               ws.bufferedAmount < 64 * 1024 &&
               nowTs >= serverCongestedUntil &&
               nextScheduledAt - nowTs > 24
