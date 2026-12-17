@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.3.6';
+const AGENT_VERSION = '1.3.7';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -4535,10 +4535,11 @@ const winInputDaemon = new WindowsInputDaemon();
 function getQualityParams(
   quality: QualityPreset,
   monitorWidth = 1920,
-  congestionLevel = 0
+  congestionLevel = 0,
+  wanHighRtt = false
 ): { scale: number; jpegQ: number; minIntervalMs: number } {
-  let maxW = 1280;
-  let jpegQ = 70;
+  let maxW = wanHighRtt ? 1152 : 1280;
+  let jpegQ = wanHighRtt ? 62 : 70;
   let minIntervalMs = 33;
 
   if (quality === 'low') {
@@ -4553,11 +4554,11 @@ function getQualityParams(
 
   if (congestionLevel === 1) {
     // Preserve resolution so delta dirty-rect streaming keeps running without triggering giant keyframes
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 70 : quality === 'low' ? 48 : 58);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 70 : quality === 'low' ? 48 : 56);
     minIntervalMs = Math.max(minIntervalMs, 55);
   } else if (congestionLevel >= 2) {
     maxW = Math.min(maxW, quality === 'high' ? 1366 : quality === 'low' ? 800 : 1024);
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 60 : quality === 'low' ? 40 : 50);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 60 : quality === 'low' ? 40 : 48);
     minIntervalMs = Math.max(minIntervalMs, 90);
   }
 
@@ -4572,9 +4573,10 @@ function captureMonitorBinary(
   forceKeyFrame: boolean,
   congestionLevel = 0,
   allowDirty = false,
-  monitorWidth = 1920
+  monitorWidth = 1920,
+  wanHighRtt = false
 ): Promise<CaptureFrameResult | null> {
-  const { scale, jpegQ } = getQualityParams(quality, monitorWidth, congestionLevel);
+  const { scale, jpegQ } = getQualityParams(quality, monitorWidth, congestionLevel, wanHighRtt);
 
   if (process.platform === 'win32') {
     return winCaptureDaemon.capture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty);
@@ -5396,7 +5398,8 @@ async function startSilentAgent(): Promise<void> {
     });
 
     let inFlightFrames = 0;
-    const frameSentTimes: number[] = [];
+    let inFlightBytes = 0;
+    const frameSentEntries: Array<{ ts: number; bytes: number }> = [];
     let smoothedRttMs = 45;
     let baselineRttMs: number | null = null;
     let serverCongestedUntil = 0;
@@ -5417,7 +5420,8 @@ async function startSilentAgent(): Promise<void> {
     const cleanupTimers = () => {
       activeStream = false;
       inFlightFrames = 0;
-      frameSentTimes.length = 0;
+      inFlightBytes = 0;
+      frameSentEntries.length = 0;
       baselineRttMs = null;
       serverCongestedUntil = 0;
       effectiveCongestion = 0;
@@ -5511,13 +5515,21 @@ async function startSilentAgent(): Promise<void> {
     };
 
     const getMaxInFlight = (curCongestion: number): number => {
-      if (curCongestion >= 2 || ws.bufferedAmount > 128 * 1024) return 1;
-      if (curCongestion === 1 || ws.bufferedAmount > 64 * 1024) {
+      if (curCongestion >= 2 || ws.bufferedAmount > 192 * 1024) return 1;
+      if (curCongestion === 1 || ws.bufferedAmount > 96 * 1024) {
         return smoothedRttMs >= 160 ? 2 : 1;
       }
-      if (smoothedRttMs >= 220) return 4;
-      if (smoothedRttMs >= 110) return 3;
+      if (smoothedRttMs >= 240) return 6;
+      if (smoothedRttMs >= 160) return 4;
+      if (smoothedRttMs >= 100) return 3;
       return 2;
+    };
+
+    const canSendMoreInFlight = (curCongestion: number): boolean => {
+      const maxInFlight = getMaxInFlight(curCongestion);
+      if (inFlightFrames >= maxInFlight) return false;
+      const maxBytes = curCongestion === 0 ? 320 * 1024 : 160 * 1024;
+      return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
     let nextScheduledAt = 0;
@@ -5529,8 +5541,15 @@ async function startSilentAgent(): Promise<void> {
         streamTimer = null;
       }
       const mon = monitors[activeMonitorIndex] || monitors[0];
-      const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, getCongestionLevel());
-      const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : minIntervalMs;
+      const curCongestion = getCongestionLevel();
+      const wanHighRtt = smoothedRttMs >= 160;
+      const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, wanHighRtt);
+      const maxInFlight = getMaxInFlight(curCongestion);
+      const pacedIntervalMs =
+        curCongestion === 0 && wanHighRtt
+          ? Math.max(minIntervalMs, Math.min(58, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
+          : minIntervalMs;
+      const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : pacedIntervalMs;
       nextScheduledAt = Date.now() + delayMs;
 
       streamTimer = setTimeout(async () => {
@@ -5538,29 +5557,35 @@ async function startSilentAgent(): Promise<void> {
         nextScheduledAt = 0;
         if (!activeStream || ws.readyState !== WebSocket.OPEN || streamBusy) return;
 
-        // Bandwidth-delay-product pacing: pipeline frames across high-RTT cloud relays without bufferbloat
+        // Bandwidth-delay-product pacing: pipeline small frames across high-RTT cloud relays while bounding total in-flight bytes
         const now = Date.now();
-        const curCongestion = getCongestionLevel();
-        if (ws.bufferedAmount > 384 * 1024) {
+        const curCong = getCongestionLevel();
+        if (ws.bufferedAmount > 512 * 1024) {
           scheduleNextFrame(40);
           return;
         }
-        const maxInFlight = getMaxInFlight(curCongestion);
         const staleTimeoutMs = Math.min(2200, Math.max(600, smoothedRttMs * 3.5));
-        if (inFlightFrames >= maxInFlight) {
+        if (!canSendMoreInFlight(curCong)) {
           if (now - lastFrameSentAt < staleTimeoutMs) {
             scheduleNextFrame(12);
             return;
           }
-          if (frameSentTimes.length > 0) frameSentTimes.shift();
-          inFlightFrames = Math.max(0, inFlightFrames - 1);
+          const popped = frameSentEntries.shift();
+          if (popped) inFlightBytes = Math.max(0, inFlightBytes - popped.bytes);
+          inFlightFrames = frameSentEntries.length;
         }
 
         const captureStart = Date.now();
         const congestionLevel = getCongestionLevel();
+        const isWanHighRtt = smoothedRttMs >= 160;
         const activeMon = monitors[activeMonitorIndex] || monitors[0];
         const monW = activeMon?.width || 1920;
-        const { minIntervalMs: targetIntervalMs } = getQualityParams(activeQuality, monW, congestionLevel);
+        const { minIntervalMs: targetIntervalMs } = getQualityParams(activeQuality, monW, congestionLevel, isWanHighRtt);
+        const curMaxInFlight = getMaxInFlight(congestionLevel);
+        const effectiveIntervalMs =
+          congestionLevel === 0 && isWanHighRtt
+            ? Math.max(targetIntervalMs, Math.min(58, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
+            : targetIntervalMs;
 
         streamBusy = true;
         let rescheduleImmediately = false;
@@ -5569,7 +5594,7 @@ async function startSilentAgent(): Promise<void> {
           const capturedMonitor = activeMonitorIndex;
           const keyIntervalMs = allowDirtyFrames ? 30000 : 10000;
           const wantKey = forceNextKeyFrame || !allowDirtyFrames || captureStart - lastKeyFrameAt >= keyIntervalMs;
-          const cap = await captureMonitorBinary(capturedMonitor, activeQuality, wantKey, congestionLevel, allowDirtyFrames, monW);
+          const cap = await captureMonitorBinary(capturedMonitor, activeQuality, wantKey, congestionLevel, allowDirtyFrames, monW, isWanHighRtt);
           if (!activeStream || ws.readyState !== WebSocket.OPEN) return;
           if (capturedMonitor !== activeMonitorIndex) {
             rescheduleImmediately = true;
@@ -5633,10 +5658,14 @@ async function startSilentAgent(): Promise<void> {
                 loggedFirstFrameThisAttach = true;
                 logAgent('INFO', `First session frame sent (${w}x${h}, isFull=${isFull}, bytes=${cap.jpegBuffer.length})`);
               }
-              inFlightFrames++;
               lastFrameSentAt = Date.now();
-              frameSentTimes.push(captureStart);
-              if (frameSentTimes.length > 16) frameSentTimes.shift();
+              frameSentEntries.push({ ts: captureStart, bytes: pkt.length });
+              inFlightBytes += pkt.length;
+              if (frameSentEntries.length > 16) {
+                const dropped = frameSentEntries.shift();
+                if (dropped) inFlightBytes = Math.max(0, inFlightBytes - dropped.bytes);
+              }
+              inFlightFrames = frameSentEntries.length;
             } catch {
               nextDelayOverride = 50;
             }
@@ -5658,7 +5687,7 @@ async function startSilentAgent(): Promise<void> {
               scheduleNextFrame(nextDelayOverride);
             } else {
               const elapsed = Date.now() - captureStart;
-              scheduleNextFrame(Math.max(2, targetIntervalMs - elapsed));
+              scheduleNextFrame(Math.max(2, effectiveIntervalMs - elapsed));
             }
           }
         }
@@ -5827,7 +5856,8 @@ async function startSilentAgent(): Promise<void> {
               );
               if (accepted) {
                 inFlightFrames = 0;
-                frameSentTimes.length = 0;
+                inFlightBytes = 0;
+                frameSentEntries.length = 0;
                 baselineRttMs = null;
                 forceNextKeyFrame = true;
                 loggedFirstFrameThisAttach = false;
@@ -5842,7 +5872,8 @@ async function startSilentAgent(): Promise<void> {
           } else {
             stopConsentPrompt();
             inFlightFrames = 0;
-            frameSentTimes.length = 0;
+            inFlightBytes = 0;
+            frameSentEntries.length = 0;
             baselineRttMs = null;
             forceNextKeyFrame = true;
             loggedFirstFrameThisAttach = false;
@@ -5873,7 +5904,8 @@ async function startSilentAgent(): Promise<void> {
           }
           if (changed) {
             inFlightFrames = 0;
-            frameSentTimes.length = 0;
+            inFlightBytes = 0;
+            frameSentEntries.length = 0;
             forceNextKeyFrame = true;
             if (activeStream && !streamBusy) {
               scheduleNextFrame(0);
@@ -5884,9 +5916,10 @@ async function startSilentAgent(): Promise<void> {
 
         case 'server:request_keyframe': {
           forceNextKeyFrame = true;
-          if (ws.bufferedAmount < 256 * 1024) {
+          if (ws.bufferedAmount < 512 * 1024) {
             inFlightFrames = 0;
-            frameSentTimes.length = 0;
+            inFlightBytes = 0;
+            frameSentEntries.length = 0;
             if (activeStream && !streamBusy) {
               scheduleNextFrame(0);
             }
@@ -5905,16 +5938,18 @@ async function startSilentAgent(): Promise<void> {
           let rttSample: number | null = null;
           if (ackTs > 1e12) {
             rttSample = Math.max(2, Math.min(2500, Date.now() - ackTs));
-            while (frameSentTimes.length > 0 && frameSentTimes[0] <= ackTs) {
-              frameSentTimes.shift();
+            while (frameSentEntries.length > 0 && frameSentEntries[0].ts <= ackTs) {
+              const acked = frameSentEntries.shift();
+              if (acked) inFlightBytes = Math.max(0, inFlightBytes - acked.bytes);
             }
-            inFlightFrames = frameSentTimes.length;
+            inFlightFrames = frameSentEntries.length;
           } else {
-            if (inFlightFrames > 0) inFlightFrames--;
-            const sentAt = frameSentTimes.shift();
-            if (typeof sentAt === 'number') {
-              rttSample = Math.max(2, Math.min(2500, Date.now() - sentAt));
+            const popped = frameSentEntries.shift();
+            if (popped) {
+              inFlightBytes = Math.max(0, inFlightBytes - popped.bytes);
+              rttSample = Math.max(2, Math.min(2500, Date.now() - popped.ts));
             }
+            inFlightFrames = frameSentEntries.length;
           }
           if (rttSample !== null) {
             if (baselineRttMs === null) {
@@ -5932,10 +5967,10 @@ async function startSilentAgent(): Promise<void> {
             serverCongestedUntil = Math.max(serverCongestedUntil, Date.now() + 900);
           }
           const curCongestion = getCongestionLevel();
-          if (activeStream && !streamBusy && !streamTimer && inFlightFrames < getMaxInFlight(curCongestion)) {
+          if (activeStream && !streamBusy && !streamTimer && canSendMoreInFlight(curCongestion)) {
             const elapsed = Date.now() - lastFrameSentAt;
             const mon = monitors[activeMonitorIndex] || monitors[0];
-            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion);
+            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, smoothedRttMs >= 160);
             const remaining = Math.max(0, minIntervalMs - elapsed);
             scheduleNextFrame(remaining);
           }
@@ -5947,6 +5982,8 @@ async function startSilentAgent(): Promise<void> {
           stopConsentPrompt();
           activeStream = false;
           inFlightFrames = 0;
+          inFlightBytes = 0;
+          frameSentEntries.length = 0;
           stopBorderOverlay();
           updateTrayState('online');
           if (streamTimer) clearTimeout(streamTimer);
@@ -5970,8 +6007,8 @@ async function startSilentAgent(): Promise<void> {
             if (
               activeStream &&
               !streamBusy &&
-              inFlightFrames < getMaxInFlight(getCongestionLevel()) &&
-              ws.bufferedAmount < 64 * 1024 &&
+              canSendMoreInFlight(getCongestionLevel()) &&
+              ws.bufferedAmount < 96 * 1024 &&
               nowTs >= serverCongestedUntil &&
               nextScheduledAt - nowTs > 24
             ) {

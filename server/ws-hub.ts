@@ -330,13 +330,13 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           if (!adminConn || adminConn.socket.readyState !== WebSocket.OPEN) continue;
 
           const adminBuffered = adminConn.socket.bufferedAmount;
-          if (adminBuffered > 192 * 1024) {
-            signalAgentCongestion(agentConn, adminBuffered > 384 * 1024 ? 1600 : 1000);
+          if (adminBuffered > 512 * 1024) {
+            signalAgentCongestion(agentConn, adminBuffered > 1024 * 1024 ? 1600 : 1000);
           }
 
-          if ((isDelta && adminBuffered > 384 * 1024) || (!isDelta && adminBuffered > 640 * 1024)) {
+          if ((isDelta && adminBuffered > 1024 * 1024) || (!isDelta && adminBuffered > 1536 * 1024)) {
             adminConn.needsKeyframe.add(authenticatedMachineId);
-            if (adminBuffered < 256 * 1024) {
+            if (adminBuffered < 512 * 1024) {
               requestAgentKeyframe(agentConn);
             }
             continue;
@@ -345,7 +345,7 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           if (adminConn.binaryFrames) {
             if (isDelta) {
               if (adminConn.needsKeyframe.has(authenticatedMachineId)) {
-                if (adminBuffered < 192 * 1024) {
+                if (adminBuffered < 512 * 1024) {
                   requestAgentKeyframe(agentConn);
                 }
                 continue;
@@ -982,8 +982,8 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
         if (agentConn) {
           const congested =
             Boolean(msg.congested) ||
-            ws.bufferedAmount > 192 * 1024 ||
-            agentConn.socket.bufferedAmount > 192 * 1024;
+            ws.bufferedAmount > 512 * 1024 ||
+            agentConn.socket.bufferedAmount > 512 * 1024;
           safeSend(agentConn.socket, { type: 'server:frame_ack', ts: msg.ts || 0, congested });
         }
         break;
