@@ -305,7 +305,9 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               updateCanvasFit();
             }
 
-            const ctx = targetCanvas.getContext('2d', { alpha: false });
+            const ctx =
+              targetCanvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+              targetCanvas.getContext('2d', { alpha: false });
             if (ctx) {
               if (pkt.isFull) {
                 ctx.drawImage(bmp, 0, 0, pkt.width, pkt.height);

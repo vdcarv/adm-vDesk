@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.3.9';
+const AGENT_VERSION = '1.4.0';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -1315,7 +1315,7 @@ internal static class CaptureHelper
 
                                 // Split separated vertical dirty clusters (e.g. moving mouse cursor + taskbar/editor)
                                 // so separated regions never inflate into a full-screen keyframe.
-                                if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 42L)
+                                if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 58L)
                                 {
                                     int bestWeight = -1;
                                     int bestY1 = -1;
@@ -1396,7 +1396,7 @@ internal static class CaptureHelper
                                     }
                                 }
 
-                                if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 68L)
+                                if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 72L)
                                 {
                                     rx = 0; ry = 0; rw = fw; rh = fh;
                                     nextDeferred = false;
@@ -1428,7 +1428,9 @@ internal static class CaptureHelper
                                         {
                                             cropBmp.UnlockBits(cbd);
                                         }
-                                        EncodeJpegToStream(cropBmp, quality, jpegCodec);
+                                        int patchAreaPct = (int)(((long)rw * (long)rh * 100L) / Math.Max(1L, (long)fw * (long)fh));
+                                        int patchQ = patchAreaPct <= 12 ? Math.Min(72, quality + 8) : (patchAreaPct >= 35 ? Math.Max(28, quality - 10) : quality);
+                                        EncodeJpegToStream(cropBmp, patchQ, jpegCodec);
                                         encodedDirtyCrop = true;
                                     }
                                 }
@@ -1464,7 +1466,8 @@ internal static class CaptureHelper
 
                 if (!encodedDirtyCrop)
                 {
-                    EncodeJpegToStream(encodeTarget, quality, jpegCodec);
+                    int fullQ = needFull && !forceKeyFrame ? Math.Max(28, quality - 8) : quality;
+                    EncodeJpegToStream(encodeTarget, fullQ, jpegCodec);
                 }
 
                 byte[] buf = cachedMs.GetBuffer();
@@ -4541,28 +4544,28 @@ function getQualityParams(
   congestionLevel = 0,
   wanHighRtt = false
 ): { scale: number; jpegQ: number; minIntervalMs: number } {
-  let maxW = wanHighRtt ? 1024 : 1280;
-  let jpegQ = wanHighRtt ? 50 : 70;
-  let minIntervalMs = 33;
+  let maxW = wanHighRtt ? 960 : 1280;
+  let jpegQ = wanHighRtt ? 44 : 70;
+  let minIntervalMs = wanHighRtt ? 36 : 33;
 
   if (quality === 'low') {
-    maxW = wanHighRtt ? 896 : 1024;
-    jpegQ = wanHighRtt ? 42 : 55;
-    minIntervalMs = 42;
+    maxW = wanHighRtt ? 854 : 1024;
+    jpegQ = wanHighRtt ? 36 : 55;
+    minIntervalMs = 44;
   } else if (quality === 'high') {
-    maxW = 1920;
-    jpegQ = wanHighRtt ? 74 : 82;
-    minIntervalMs = 30;
+    maxW = wanHighRtt ? 1600 : 1920;
+    jpegQ = wanHighRtt ? 68 : 82;
+    minIntervalMs = 33;
   }
 
   // Keep resolution (maxW/scale) constant across congestion levels so dirty-rect streaming
   // never resets into giant full-screen keyframes right when the link is recovering.
   if (congestionLevel === 1) {
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 62 : quality === 'low' ? 36 : 42);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 56 : quality === 'low' ? 30 : 36);
     minIntervalMs = Math.max(minIntervalMs, 48);
   } else if (congestionLevel >= 2) {
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 50 : quality === 'low' ? 30 : 35);
-    minIntervalMs = Math.max(minIntervalMs, 78);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 44 : quality === 'low' ? 26 : 30);
+    minIntervalMs = Math.max(minIntervalMs, 75);
   }
 
   const safeMonW = Math.max(640, monitorWidth || 1920);
@@ -5506,38 +5509,34 @@ async function startSilentAgent(): Promise<void> {
       const baseFloor = Math.max(30, baselineRttMs ?? smoothedRttMs);
       const rttBloatMs = Math.max(0, smoothedRttMs - baseFloor);
       let instant = 0;
-      if (ws.bufferedAmount > 384 * 1024 || rttBloatMs > 480 || smoothedRttMs > 1400) {
+      if (ws.bufferedAmount > 224 * 1024 || rttBloatMs > 250 || smoothedRttMs > 1100) {
         instant = 2;
       } else if (
-        ws.bufferedAmount > 160 * 1024 ||
+        ws.bufferedAmount > 96 * 1024 ||
         now < serverCongestedUntil ||
-        rttBloatMs > 260 ||
-        smoothedRttMs > 900
+        rttBloatMs > 120 ||
+        smoothedRttMs > 700
       ) {
         instant = 1;
       }
       if (instant >= effectiveCongestion) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 1500;
+          congestionHoldUntil = now + (instant >= 2 ? 1300 : 1000);
         }
       } else if (now >= congestionHoldUntil) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 1100;
+          congestionHoldUntil = now + 900;
         }
       }
       return effectiveCongestion;
     };
 
     const getMaxInFlight = (curCongestion: number): number => {
-      if (curCongestion >= 2 || ws.bufferedAmount > 256 * 1024) return 1;
-      if (curCongestion === 1 || ws.bufferedAmount > 128 * 1024) {
-        return smoothedRttMs >= 200 ? 3 : 2;
-      }
-      if (smoothedRttMs >= 260) return 6;
-      if (smoothedRttMs >= 140) return 4;
-      return 3;
+      if (curCongestion >= 2 || ws.bufferedAmount > 160 * 1024) return 1;
+      if (curCongestion === 1 || ws.bufferedAmount > 80 * 1024) return 2;
+      return smoothedRttMs >= 160 ? 3 : 2;
     };
 
     const canSendMoreInFlight = (curCongestion: number): boolean => {
@@ -5545,12 +5544,12 @@ async function startSilentAgent(): Promise<void> {
       if (inFlightFrames >= maxInFlight) return false;
       const maxBytes =
         curCongestion >= 2
-          ? 72 * 1024
+          ? 40 * 1024
           : curCongestion === 1
-            ? 140 * 1024
-            : smoothedRttMs >= 220
-              ? 320 * 1024
-              : 220 * 1024;
+            ? 72 * 1024
+            : smoothedRttMs >= 180
+              ? 140 * 1024
+              : 110 * 1024;
       return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
