@@ -11,6 +11,7 @@ import {
   buildWindowsExeGeneratorBat,
   compileWindowsExeOnServer,
 } from './server/windows-exe-kit.ts';
+import { buildTotalUninstallerBat } from './server/uninstaller.ts';
 import {
   type AuthenticatedRequest,
   authenticateAdminCredentials,
@@ -268,6 +269,14 @@ app.get('/api/download/server-installer', requireAdmin, (_req, res) => {
   const batContent = buildServerConfiguratorBat(PORT);
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', 'attachment; filename="vDesk-Configurar-Servidor.bat"');
+  res.send(batContent);
+});
+
+// Total Windows Uninstaller (cleanly removes agent, TI app, tasks, registry, shortcuts, and folders)
+app.get('/api/download/uninstaller', requireAdmin, (_req, res) => {
+  const batContent = buildTotalUninstallerBat();
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', 'attachment; filename="vDesk-Desinstalador-Total.bat"');
   res.send(batContent);
 });
 

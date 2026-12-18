@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.3.7';
+const AGENT_VERSION = '1.3.8';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -4538,13 +4538,13 @@ function getQualityParams(
   congestionLevel = 0,
   wanHighRtt = false
 ): { scale: number; jpegQ: number; minIntervalMs: number } {
-  let maxW = wanHighRtt ? 1152 : 1280;
-  let jpegQ = wanHighRtt ? 62 : 70;
+  let maxW = wanHighRtt ? 1024 : 1280;
+  let jpegQ = wanHighRtt ? 55 : 70;
   let minIntervalMs = 33;
 
   if (quality === 'low') {
-    maxW = 1024;
-    jpegQ = 55;
+    maxW = wanHighRtt ? 960 : 1024;
+    jpegQ = wanHighRtt ? 48 : 55;
     minIntervalMs = 45;
   } else if (quality === 'high') {
     maxW = 1920;
@@ -4554,12 +4554,12 @@ function getQualityParams(
 
   if (congestionLevel === 1) {
     // Preserve resolution so delta dirty-rect streaming keeps running without triggering giant keyframes
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 70 : quality === 'low' ? 48 : 56);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 68 : quality === 'low' ? 44 : 50);
     minIntervalMs = Math.max(minIntervalMs, 55);
   } else if (congestionLevel >= 2) {
-    maxW = Math.min(maxW, quality === 'high' ? 1366 : quality === 'low' ? 800 : 1024);
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 60 : quality === 'low' ? 40 : 48);
-    minIntervalMs = Math.max(minIntervalMs, 90);
+    maxW = Math.min(maxW, quality === 'high' ? 1280 : quality === 'low' ? 768 : 960);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 58 : quality === 'low' ? 38 : 44);
+    minIntervalMs = Math.max(minIntervalMs, 95);
   }
 
   const safeMonW = Math.max(640, monitorWidth || 1920);
@@ -5407,6 +5407,7 @@ async function startSilentAgent(): Promise<void> {
     let congestionHoldUntil = 0;
     let lastFrameSentAt = 0;
     let lastKeyFrameAt = 0;
+    let lastRttReportAt = 0;
     let forceNextKeyFrame = true;
     let loggedFirstFrameThisAttach = false;
     let loggedFirstInputThisAttach = false;
@@ -5423,6 +5424,7 @@ async function startSilentAgent(): Promise<void> {
       inFlightBytes = 0;
       frameSentEntries.length = 0;
       baselineRttMs = null;
+      lastRttReportAt = 0;
       serverCongestedUntil = 0;
       effectiveCongestion = 0;
       congestionHoldUntil = 0;
@@ -5515,20 +5517,19 @@ async function startSilentAgent(): Promise<void> {
     };
 
     const getMaxInFlight = (curCongestion: number): number => {
-      if (curCongestion >= 2 || ws.bufferedAmount > 192 * 1024) return 1;
-      if (curCongestion === 1 || ws.bufferedAmount > 96 * 1024) {
-        return smoothedRttMs >= 160 ? 2 : 1;
+      if (curCongestion >= 2 || ws.bufferedAmount > 128 * 1024) return 1;
+      if (curCongestion === 1 || ws.bufferedAmount > 64 * 1024) {
+        return smoothedRttMs >= 180 ? 2 : 1;
       }
-      if (smoothedRttMs >= 240) return 6;
-      if (smoothedRttMs >= 160) return 4;
-      if (smoothedRttMs >= 100) return 3;
+      if (smoothedRttMs >= 220) return 4;
+      if (smoothedRttMs >= 120) return 3;
       return 2;
     };
 
     const canSendMoreInFlight = (curCongestion: number): boolean => {
       const maxInFlight = getMaxInFlight(curCongestion);
       if (inFlightFrames >= maxInFlight) return false;
-      const maxBytes = curCongestion === 0 ? 320 * 1024 : 160 * 1024;
+      const maxBytes = curCongestion === 0 ? 128 * 1024 : 64 * 1024;
       return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
@@ -5961,6 +5962,11 @@ async function startSilentAgent(): Promise<void> {
                   ? baselineRttMs * 0.65 + rttSample * 0.35
                   : Math.min(600, baselineRttMs + 0.4);
               smoothedRttMs = Math.round(smoothedRttMs * 0.72 + rttSample * 0.28);
+            }
+            const nowRtt = Date.now();
+            if (nowRtt - lastRttReportAt >= 900 && ws.readyState === WebSocket.OPEN) {
+              lastRttReportAt = nowRtt;
+              ws.send(JSON.stringify({ type: 'agent:session_rtt', rttMs: smoothedRttMs }));
             }
           }
           if (msg.congested === true) {

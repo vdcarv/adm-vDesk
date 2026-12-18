@@ -68,6 +68,7 @@ export default function App() {
   const [activeSessionMachineId, setActiveSessionMachineId] = useState<string | null>(null);
   const [consentPending, setConsentPending] = useState(false);
   const [latestFrame, setLatestFrame] = useState<FramePayload | null>(null);
+  const [sessionRttMs, setSessionRttMs] = useState<number | null>(null);
   const [remoteClipboard, setRemoteClipboard] = useState<string | null>(null);
   const [fsListResult, setFsListResult] = useState<RemoteFsListResult | null>(null);
   const [fsDownloadResult, setFsDownloadResult] = useState<RemoteFileDownloadResult | null>(null);
@@ -305,6 +306,12 @@ export default function App() {
             setRemoteClipboard(String(msg.text || ''));
             break;
           }
+          case 'session:rtt': {
+            if (String(msg.machineId || '') === activeSessionIdRef.current && typeof msg.rttMs === 'number') {
+              setSessionRttMs(Math.max(1, Math.round(msg.rttMs)));
+            }
+            break;
+          }
           case 'session:fs_list_result': {
             setFsListResult(msg as unknown as RemoteFsListResult);
             break;
@@ -332,6 +339,7 @@ export default function App() {
             setConsentPending(false);
             setActiveSessionMachineId(null);
             setLatestFrame(null);
+            setSessionRttMs(null);
             if (typeof msg.error === 'string' || typeof msg.reason === 'string') {
               setSessionError(String(msg.error || msg.reason));
               setTimeout(() => setSessionError(null), 5000);
@@ -394,6 +402,7 @@ export default function App() {
     setSessionError(null);
     setConsentPending(false);
     setLatestFrame(null);
+    setSessionRttMs(null);
     setRemoteClipboard(null);
     setFsListResult(null);
     setFsDownloadResult(null);
@@ -473,6 +482,7 @@ export default function App() {
     setConsentPending(false);
     setActiveSessionMachineId(null);
     setLatestFrame(null);
+    setSessionRttMs(null);
   };
 
   const sendSessionCommand = useCallback(
@@ -720,6 +730,13 @@ export default function App() {
     );
   };
 
+  const handleDownloadUninstaller = async () => {
+    await triggerAuthDownload(
+      '/api/download/uninstaller',
+      'vDesk-Desinstalador-Total.bat'
+    );
+  };
+
   if (checkingAuth && !splashMode) {
     return (
       <div className="min-h-screen bg-[#0B0D11] flex items-center justify-center text-sm text-[#9CA3AF]">
@@ -835,6 +852,7 @@ export default function App() {
               onDownloadPanelExe={handleDownloadPanelExe}
               onDownloadServerInstaller={handleDownloadServerInstaller}
               onDownloadExeBuilder={handleDownloadExeBuilder}
+              onDownloadUninstaller={handleDownloadUninstaller}
               onCreateGroup={handleCreateGroup}
             />
             <TestEndpointAgent groups={groups.map((g) => g.name)} />
@@ -847,6 +865,7 @@ export default function App() {
           machine={activeSessionMachine}
           consentPending={consentPending}
           latestFrame={latestFrame}
+          sessionRttMs={sessionRttMs}
           onRegisterFrameHandler={handleRegisterFrameHandler}
           onFrameAck={handleFrameAck}
           onRequestKeyframe={handleRequestKeyframe}

@@ -656,6 +656,23 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
         break;
       }
 
+      case 'agent:session_rtt': {
+        const rttMs = Math.max(1, Math.min(9999, Math.round(Number(msg.rttMs || 0))));
+        if (rttMs > 0) {
+          for (const adminConnId of agentConn.activeAdmins) {
+            const adminConn = admins.get(adminConnId);
+            if (adminConn) {
+              safeSend(adminConn.socket, {
+                type: 'session:rtt',
+                machineId: authenticatedMachineId,
+                rttMs,
+              });
+            }
+          }
+        }
+        break;
+      }
+
       case 'agent:fs_list_result':
         forwardAgentReplyToAdmin(agentConn, msg, 'session:fs_list_result');
         break;
@@ -971,7 +988,7 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
       }
 
       case 'admin:ping': {
-        safeSend(ws, { type: 'server:pong' });
+        safeSend(ws, { type: 'server:pong', ts: typeof msg.ts === 'number' ? msg.ts : 0 });
         break;
       }
 

@@ -7,6 +7,7 @@ import {
   Monitor,
   Package,
   Server,
+  Trash2,
 } from 'lucide-react';
 import type { GroupRecord } from '../../shared/protocol.ts';
 import { VDeskIconMark } from './VDeskLogo.tsx';
@@ -19,6 +20,7 @@ interface DownloadStationViewProps {
   onDownloadPanelExe: () => Promise<void>;
   onDownloadServerInstaller: () => Promise<void>;
   onDownloadExeBuilder: (groupName: string) => Promise<void>;
+  onDownloadUninstaller: () => Promise<void>;
   onCreateGroup: (name: string, description: string) => Promise<string | null>;
 }
 
@@ -30,12 +32,13 @@ export const DownloadStationView: React.FC<DownloadStationViewProps> = ({
   onDownloadPanelExe,
   onDownloadServerInstaller,
   onDownloadExeBuilder,
+  onDownloadUninstaller,
   onCreateGroup,
 }) => {
   const [selectedGroup, setSelectedGroup] = useState(
     groups[0]?.name || 'Matriz — Administrativo'
   );
-  const [downloadingKey, setDownloadingKey] = useState<'full' | 'station' | 'panel' | 'server' | 'exe' | null>(null);
+  const [downloadingKey, setDownloadingKey] = useState<'full' | 'station' | 'panel' | 'server' | 'exe' | 'uninstall' | null>(null);
   const [downloadedMsg, setDownloadedMsg] = useState<string | null>(null);
 
   const [newGroupName, setNewGroupName] = useState('');
@@ -43,7 +46,7 @@ export const DownloadStationView: React.FC<DownloadStationViewProps> = ({
   const [groupError, setGroupError] = useState<string | null>(null);
 
   const runDownload = async (
-    key: 'full' | 'station' | 'panel' | 'server' | 'exe',
+    key: 'full' | 'station' | 'panel' | 'server' | 'exe' | 'uninstall',
     fn: () => Promise<void>,
     msg: string
   ) => {
@@ -260,6 +263,35 @@ export const DownloadStationView: React.FC<DownloadStationViewProps> = ({
                 </button>
               </div>
             )}
+
+            <div className="bg-[#0C0E13] border border-[#2D2228] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <p className="text-sm font-bold text-[#F3F4F6]">
+                  Desinstalador Total do vDesk (.bat)
+                </p>
+                <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                  Remove por completo processos, tarefas agendadas, registros, atalhos e pastas do agente/app para fazer uma reinstalação ou atualização limpa.
+                </p>
+              </div>
+              <button
+                onClick={() =>
+                  void runDownload(
+                    'uninstall',
+                    onDownloadUninstaller,
+                    'vDesk-Desinstalador-Total.bat baixado — execute como administrador nos PCs para limpar tudo antes de atualizar.'
+                  )
+                }
+                disabled={downloadingKey !== null}
+                className="shrink-0 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#FCA5A5] bg-[#1F1417] hover:bg-[#2B191E] border border-[#5B252E] disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>
+                  {downloadingKey === 'uninstall'
+                    ? 'Gerando...'
+                    : 'Baixar Desinstalador Total'}
+                </span>
+              </button>
+            </div>
 
             {downloadedMsg && (
               <div className="flex items-center gap-2 text-xs font-medium text-[#34D399]">

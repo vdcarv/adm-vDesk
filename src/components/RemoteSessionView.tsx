@@ -68,6 +68,7 @@ interface RemoteSessionViewProps {
   machine: MachineRecord;
   consentPending?: boolean;
   latestFrame: FramePayload | null;
+  sessionRttMs?: number | null;
   onRegisterFrameHandler?: (handler: ((pkt: BinaryFramePacket) => void) | null) => void;
   onFrameAck?: (machineId: string, ts: number, congested?: boolean) => void;
   onRequestKeyframe?: (machineId: string) => void;
@@ -103,6 +104,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   machine,
   consentPending = false,
   latestFrame,
+  sessionRttMs = null,
   onRegisterFrameHandler,
   onFrameAck,
   onRequestKeyframe,
@@ -138,7 +140,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const decodingRef = useRef(false);
   const canvasSyncedRef = useRef(false);
   const lastKeyReqAtRef = useRef(0);
-  const lastLatencyUiAtRef = useRef(0);
   const lastFrameAtRef = useRef(0);
   const sessionAttachedAtRef = useRef(Date.now());
   const unmountedRef = useRef(false);
@@ -152,7 +153,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [activeTool, setActiveTool] = useState<ToolDrawerTab>('none');
   const [inputEnabled, setInputEnabled] = useState(true);
   const [hasVideoFrame, setHasVideoFrame] = useState(false);
-  const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [indicatorReplayKey, setIndicatorReplayKey] = useState(0);
   const wasConsentPendingRef = useRef(consentPending);
 
@@ -301,13 +301,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             lastFrameAtRef.current = Date.now();
             setHasVideoFrame((prev) => (prev ? prev : true));
             onFrameAck?.(machine.id, pkt.timestamp, frameQueueRef.current.length >= 4);
-
-            const now = Date.now();
-            if (now - lastLatencyUiAtRef.current >= 500 && pkt.timestamp > 0) {
-              lastLatencyUiAtRef.current = now;
-              const delta = Math.max(1, now - pkt.timestamp);
-              setLatencyMs(delta < 5000 ? delta : null);
-            }
           } catch {
             onFrameAck?.(machine.id, pkt.timestamp, true);
             if (!pkt.isFull) {
@@ -378,12 +371,6 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       canvasSyncedRef.current = true;
       lastFrameAtRef.current = Date.now();
       setHasVideoFrame((prev) => (prev ? prev : true));
-      const now = Date.now();
-      if (latestFrame.timestamp && now - lastLatencyUiAtRef.current >= 500) {
-        lastLatencyUiAtRef.current = now;
-        const delta = Math.max(1, now - latestFrame.timestamp);
-        setLatencyMs(delta < 5000 ? delta : null);
-      }
     };
     img.src = latestFrame.dataUrl;
     return () => {
@@ -654,10 +641,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             <p className="text-xs text-[#9CA3AF] truncate">
               Usuário: {machine.windowsUser || 'N/A'} · IP:{' '}
               <span className="font-mono">{machine.ipAddress}</span>
-              {latencyMs !== null && (
+              {sessionRttMs !== null && (
                 <>
                   {' '}
-                  · <span className="font-mono tabular-nums text-[#D1D5DB]">{latencyMs} ms</span>
+                  · <span className="font-mono tabular-nums text-[#D1D5DB]">{sessionRttMs} ms</span>
                 </>
               )}
             </p>
