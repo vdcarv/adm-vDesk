@@ -1834,7 +1834,7 @@ namespace VDeskDesktopApp
                 {
                     needKey = true;
                 }
-                else if (pendingFrames.Count >= 6)
+                else if (pendingFrames.Count >= 20)
                 {
                     pendingFrames.Clear();
                     canvasSynced = false;
@@ -1921,7 +1921,7 @@ namespace VDeskDesktopApp
                             return;
                         }
                         item = pendingFrames.Dequeue();
-                        queueCongested = (pendingFrames.Count >= 4);
+                        queueCongested = (pendingFrames.Count >= 10);
                     }
 
                     byte[] jpeg = null;

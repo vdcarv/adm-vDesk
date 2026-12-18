@@ -254,39 +254,57 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       decodingRef.current = true;
       try {
         while (frameQueueRef.current.length > 0 && !unmountedRef.current) {
-          const pkt = frameQueueRef.current.shift()!;
-          const canvas = screenCanvasRef.current;
-          if (!canvas || !pkt.width || !pkt.height || !pkt.rw || !pkt.rh) continue;
+          const batch = frameQueueRef.current.splice(0, 6);
+          const decoded = await Promise.all(
+            batch.map(async (pkt) => {
+              const canvas = screenCanvasRef.current;
+              if (!canvas || !pkt.width || !pkt.height || !pkt.rw || !pkt.rh) {
+                return { pkt, bmp: null as ImageBitmap | null, bad: true };
+              }
+              try {
+                const blob = new Blob([pkt.jpegBytes as Uint8Array<ArrayBuffer>], { type: 'image/jpeg' });
+                const bmp = await createImageBitmap(blob);
+                return { pkt, bmp, bad: false };
+              } catch {
+                return { pkt, bmp: null as ImageBitmap | null, bad: true };
+              }
+            })
+          );
 
-          const sizeChanged = canvas.width !== pkt.width || canvas.height !== pkt.height;
-          if (!pkt.isFull && (sizeChanged || !canvasSyncedRef.current)) {
-            onFrameAck?.(machine.id, pkt.timestamp, true);
-            const now = Date.now();
-            if (now - lastKeyReqAtRef.current > 280) {
-              lastKeyReqAtRef.current = now;
-              onRequestKeyframe?.(machine.id);
-            }
-            continue;
+          if (unmountedRef.current) {
+            for (const item of decoded) item.bmp?.close();
+            break;
           }
 
-          try {
-            const blob = new Blob([pkt.jpegBytes as Uint8Array<ArrayBuffer>], { type: 'image/jpeg' });
-            const bmp = await createImageBitmap(blob);
-            if (unmountedRef.current) {
-              bmp.close();
-              break;
-            }
+          let lastAckTs = 0;
+          let needKey = false;
+          for (const { pkt, bmp, bad } of decoded) {
             const targetCanvas = screenCanvasRef.current;
-            if (!targetCanvas) {
-              bmp.close();
+            if (!bmp || bad || !targetCanvas) {
+              bmp?.close();
+              if (!pkt.isFull) {
+                canvasSyncedRef.current = false;
+                needKey = true;
+              }
+              lastAckTs = pkt.timestamp;
               continue;
             }
-            if (targetCanvas.width !== pkt.width || targetCanvas.height !== pkt.height) {
+
+            const sizeChanged = targetCanvas.width !== pkt.width || targetCanvas.height !== pkt.height;
+            if (!pkt.isFull && (sizeChanged || !canvasSyncedRef.current)) {
+              bmp.close();
+              needKey = true;
+              lastAckTs = pkt.timestamp;
+              continue;
+            }
+
+            if (sizeChanged) {
               targetCanvas.width = pkt.width;
               targetCanvas.height = pkt.height;
               canvasSyncedRef.current = false;
               updateCanvasFit();
             }
+
             const ctx = targetCanvas.getContext('2d', { alpha: false });
             if (ctx) {
               if (pkt.isFull) {
@@ -297,19 +315,21 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               }
             }
             bmp.close();
-
             lastFrameAtRef.current = Date.now();
+            lastAckTs = pkt.timestamp;
+          }
+
+          if (lastFrameAtRef.current > 0) {
             setHasVideoFrame((prev) => (prev ? prev : true));
-            onFrameAck?.(machine.id, pkt.timestamp, frameQueueRef.current.length >= 4);
-          } catch {
-            onFrameAck?.(machine.id, pkt.timestamp, true);
-            if (!pkt.isFull) {
-              canvasSyncedRef.current = false;
-              const now = Date.now();
-              if (now - lastKeyReqAtRef.current > 280) {
-                lastKeyReqAtRef.current = now;
-                onRequestKeyframe?.(machine.id);
-              }
+          }
+          if (lastAckTs > 0) {
+            onFrameAck?.(machine.id, lastAckTs, needKey || frameQueueRef.current.length >= 10);
+          }
+          if (needKey) {
+            const now = Date.now();
+            if (now - lastKeyReqAtRef.current > 280) {
+              lastKeyReqAtRef.current = now;
+              onRequestKeyframe?.(machine.id);
             }
           }
         }
@@ -326,14 +346,14 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       if (pkt.isFull) {
         frameQueueRef.current = [pkt];
       } else if (!canvasSyncedRef.current && frameQueueRef.current.length === 0) {
-        onFrameAck?.(machine.id, pkt.timestamp, true);
+        onFrameAck?.(machine.id, pkt.timestamp, false);
         const now = Date.now();
         if (now - lastKeyReqAtRef.current > 280) {
           lastKeyReqAtRef.current = now;
           onRequestKeyframe?.(machine.id);
         }
         return;
-      } else if (frameQueueRef.current.length >= 6) {
+      } else if (frameQueueRef.current.length >= 20) {
         frameQueueRef.current = [];
         canvasSyncedRef.current = false;
         onFrameAck?.(machine.id, pkt.timestamp, true);
@@ -350,7 +370,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     });
 
     return () => onRegisterFrameHandler(null);
-  }, [machine.id, onRegisterFrameHandler, onFrameAck, onRequestKeyframe]);
+  }, [machine.id, onRegisterFrameHandler, onFrameAck, onRequestKeyframe, updateCanvasFit]);
 
   useEffect(() => {
     if (!latestFrame?.dataUrl) return;

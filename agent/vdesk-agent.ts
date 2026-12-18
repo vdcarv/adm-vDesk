@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.3.8';
+const AGENT_VERSION = '1.3.9';
 const BEACON_PORT = 41234;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
@@ -492,7 +492,8 @@ internal static class CaptureHelper
         public MonEntry[] ResMonitors = null;
         public string ResError = null;
 
-        private bool preferPlainSrcCopy = false;
+        private bool preferPlainSrcCopy = true;
+        private bool checkedAllBlackFallback = false;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hDib = IntPtr.Zero;
         private IntPtr oldObj = IntPtr.Zero;
@@ -673,36 +674,38 @@ internal static class CaptureHelper
                     ResError = "CreateDIBSection failed";
                     return false;
                 }
-                if (!preferPlainSrcCopy)
-                {
-                    bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
-                    if (bltOk)
-                    {
-                        GdiFlush();
-                        if (IsSampleAllBlack(w, h))
-                        {
-                            bool plainOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
-                            if (plainOk)
-                            {
-                                GdiFlush();
-                                if (!IsSampleAllBlack(w, h))
-                                {
-                                    preferPlainSrcCopy = true;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
-                    }
-                }
-                else
+                if (preferPlainSrcCopy)
                 {
                     bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
                     if (!bltOk)
                     {
                         bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
+                        if (bltOk) preferPlainSrcCopy = false;
+                    }
+                    else if (!checkedAllBlackFallback)
+                    {
+                        checkedAllBlackFallback = true;
+                        GdiFlush();
+                        if (IsSampleAllBlack(w, h))
+                        {
+                            bool capOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
+                            if (capOk)
+                            {
+                                GdiFlush();
+                                if (!IsSampleAllBlack(w, h))
+                                {
+                                    preferPlainSrcCopy = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
+                    if (!bltOk)
+                    {
+                        bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
                     }
                 }
             }
@@ -711,7 +714,7 @@ internal static class CaptureHelper
                 ReleaseDC(releaseTarget, srcDc);
             }
 
-            if ((!bltOk || IsSampleAllBlack(w, h)) && !usedWindowDc)
+            if (!bltOk && !usedWindowDc)
             {
                 IntPtr deskHwnd = GetDesktopWindow();
                 IntPtr winDc = GetWindowDC(deskHwnd);
@@ -4539,27 +4542,27 @@ function getQualityParams(
   wanHighRtt = false
 ): { scale: number; jpegQ: number; minIntervalMs: number } {
   let maxW = wanHighRtt ? 1024 : 1280;
-  let jpegQ = wanHighRtt ? 55 : 70;
+  let jpegQ = wanHighRtt ? 50 : 70;
   let minIntervalMs = 33;
 
   if (quality === 'low') {
-    maxW = wanHighRtt ? 960 : 1024;
-    jpegQ = wanHighRtt ? 48 : 55;
-    minIntervalMs = 45;
+    maxW = wanHighRtt ? 896 : 1024;
+    jpegQ = wanHighRtt ? 42 : 55;
+    minIntervalMs = 42;
   } else if (quality === 'high') {
     maxW = 1920;
-    jpegQ = 82;
+    jpegQ = wanHighRtt ? 74 : 82;
     minIntervalMs = 30;
   }
 
+  // Keep resolution (maxW/scale) constant across congestion levels so dirty-rect streaming
+  // never resets into giant full-screen keyframes right when the link is recovering.
   if (congestionLevel === 1) {
-    // Preserve resolution so delta dirty-rect streaming keeps running without triggering giant keyframes
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 68 : quality === 'low' ? 44 : 50);
-    minIntervalMs = Math.max(minIntervalMs, 55);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 62 : quality === 'low' ? 36 : 42);
+    minIntervalMs = Math.max(minIntervalMs, 48);
   } else if (congestionLevel >= 2) {
-    maxW = Math.min(maxW, quality === 'high' ? 1280 : quality === 'low' ? 768 : 960);
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 58 : quality === 'low' ? 38 : 44);
-    minIntervalMs = Math.max(minIntervalMs, 95);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 50 : quality === 'low' ? 30 : 35);
+    minIntervalMs = Math.max(minIntervalMs, 78);
   }
 
   const safeMonW = Math.max(640, monitorWidth || 1920);
@@ -5402,6 +5405,7 @@ async function startSilentAgent(): Promise<void> {
     const frameSentEntries: Array<{ ts: number; bytes: number }> = [];
     let smoothedRttMs = 45;
     let baselineRttMs: number | null = null;
+    let wanHighRttActive = false;
     let serverCongestedUntil = 0;
     let effectiveCongestion = 0;
     let congestionHoldUntil = 0;
@@ -5424,6 +5428,7 @@ async function startSilentAgent(): Promise<void> {
       inFlightBytes = 0;
       frameSentEntries.length = 0;
       baselineRttMs = null;
+      wanHighRttActive = false;
       lastRttReportAt = 0;
       serverCongestedUntil = 0;
       effectiveCongestion = 0;
@@ -5487,49 +5492,65 @@ async function startSilentAgent(): Promise<void> {
       }
     }, 15000);
 
+    const getWanHighRtt = (): boolean => {
+      if (!wanHighRttActive && smoothedRttMs >= 155) {
+        wanHighRttActive = true;
+      } else if (wanHighRttActive && smoothedRttMs < 110) {
+        wanHighRttActive = false;
+      }
+      return wanHighRttActive;
+    };
+
     const getCongestionLevel = (): number => {
       const now = Date.now();
       const baseFloor = Math.max(30, baselineRttMs ?? smoothedRttMs);
       const rttBloatMs = Math.max(0, smoothedRttMs - baseFloor);
       let instant = 0;
-      if (ws.bufferedAmount > 256 * 1024 || rttBloatMs > 320 || smoothedRttMs > 950) {
+      if (ws.bufferedAmount > 384 * 1024 || rttBloatMs > 480 || smoothedRttMs > 1400) {
         instant = 2;
       } else if (
-        ws.bufferedAmount > 96 * 1024 ||
+        ws.bufferedAmount > 160 * 1024 ||
         now < serverCongestedUntil ||
-        rttBloatMs > 160 ||
-        smoothedRttMs > 600
+        rttBloatMs > 260 ||
+        smoothedRttMs > 900
       ) {
         instant = 1;
       }
       if (instant >= effectiveCongestion) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 3000;
+          congestionHoldUntil = now + 1500;
         }
       } else if (now >= congestionHoldUntil) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 2000;
+          congestionHoldUntil = now + 1100;
         }
       }
       return effectiveCongestion;
     };
 
     const getMaxInFlight = (curCongestion: number): number => {
-      if (curCongestion >= 2 || ws.bufferedAmount > 128 * 1024) return 1;
-      if (curCongestion === 1 || ws.bufferedAmount > 64 * 1024) {
-        return smoothedRttMs >= 180 ? 2 : 1;
+      if (curCongestion >= 2 || ws.bufferedAmount > 256 * 1024) return 1;
+      if (curCongestion === 1 || ws.bufferedAmount > 128 * 1024) {
+        return smoothedRttMs >= 200 ? 3 : 2;
       }
-      if (smoothedRttMs >= 220) return 4;
-      if (smoothedRttMs >= 120) return 3;
-      return 2;
+      if (smoothedRttMs >= 260) return 6;
+      if (smoothedRttMs >= 140) return 4;
+      return 3;
     };
 
     const canSendMoreInFlight = (curCongestion: number): boolean => {
       const maxInFlight = getMaxInFlight(curCongestion);
       if (inFlightFrames >= maxInFlight) return false;
-      const maxBytes = curCongestion === 0 ? 128 * 1024 : 64 * 1024;
+      const maxBytes =
+        curCongestion >= 2
+          ? 72 * 1024
+          : curCongestion === 1
+            ? 140 * 1024
+            : smoothedRttMs >= 220
+              ? 320 * 1024
+              : 220 * 1024;
       return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
@@ -5543,12 +5564,12 @@ async function startSilentAgent(): Promise<void> {
       }
       const mon = monitors[activeMonitorIndex] || monitors[0];
       const curCongestion = getCongestionLevel();
-      const wanHighRtt = smoothedRttMs >= 160;
+      const wanHighRtt = getWanHighRtt();
       const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, wanHighRtt);
       const maxInFlight = getMaxInFlight(curCongestion);
       const pacedIntervalMs =
         curCongestion === 0 && wanHighRtt
-          ? Math.max(minIntervalMs, Math.min(58, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
+          ? Math.max(minIntervalMs, Math.min(42, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
           : minIntervalMs;
       const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : pacedIntervalMs;
       nextScheduledAt = Date.now() + delayMs;
@@ -5562,13 +5583,13 @@ async function startSilentAgent(): Promise<void> {
         const now = Date.now();
         const curCong = getCongestionLevel();
         if (ws.bufferedAmount > 512 * 1024) {
-          scheduleNextFrame(40);
+          scheduleNextFrame(35);
           return;
         }
-        const staleTimeoutMs = Math.min(2200, Math.max(600, smoothedRttMs * 3.5));
+        const staleTimeoutMs = Math.min(1400, Math.max(450, smoothedRttMs * 2.2));
         if (!canSendMoreInFlight(curCong)) {
           if (now - lastFrameSentAt < staleTimeoutMs) {
-            scheduleNextFrame(12);
+            scheduleNextFrame(10);
             return;
           }
           const popped = frameSentEntries.shift();
@@ -5578,14 +5599,14 @@ async function startSilentAgent(): Promise<void> {
 
         const captureStart = Date.now();
         const congestionLevel = getCongestionLevel();
-        const isWanHighRtt = smoothedRttMs >= 160;
+        const isWanHighRtt = getWanHighRtt();
         const activeMon = monitors[activeMonitorIndex] || monitors[0];
         const monW = activeMon?.width || 1920;
         const { minIntervalMs: targetIntervalMs } = getQualityParams(activeQuality, monW, congestionLevel, isWanHighRtt);
         const curMaxInFlight = getMaxInFlight(congestionLevel);
         const effectiveIntervalMs =
           congestionLevel === 0 && isWanHighRtt
-            ? Math.max(targetIntervalMs, Math.min(58, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
+            ? Math.max(targetIntervalMs, Math.min(42, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
             : targetIntervalMs;
 
         streamBusy = true;
@@ -5860,6 +5881,7 @@ async function startSilentAgent(): Promise<void> {
                 inFlightBytes = 0;
                 frameSentEntries.length = 0;
                 baselineRttMs = null;
+                wanHighRttActive = false;
                 forceNextKeyFrame = true;
                 loggedFirstFrameThisAttach = false;
                 loggedFirstInputThisAttach = false;
@@ -5876,6 +5898,7 @@ async function startSilentAgent(): Promise<void> {
             inFlightBytes = 0;
             frameSentEntries.length = 0;
             baselineRttMs = null;
+            wanHighRttActive = false;
             forceNextKeyFrame = true;
             loggedFirstFrameThisAttach = false;
             loggedFirstInputThisAttach = false;
@@ -5976,7 +5999,7 @@ async function startSilentAgent(): Promise<void> {
           if (activeStream && !streamBusy && !streamTimer && canSendMoreInFlight(curCongestion)) {
             const elapsed = Date.now() - lastFrameSentAt;
             const mon = monitors[activeMonitorIndex] || monitors[0];
-            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, smoothedRttMs >= 160);
+            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, getWanHighRtt());
             const remaining = Math.max(0, minIntervalMs - elapsed);
             scheduleNextFrame(remaining);
           }
