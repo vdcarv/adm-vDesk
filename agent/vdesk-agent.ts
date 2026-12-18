@@ -6,7 +6,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import readline from 'readline';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import type {
   BatchActionType,
   MonitorInfo,
@@ -24,8 +24,9 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.4.0';
+const AGENT_VERSION = '1.4.1';
 const BEACON_PORT = 41234;
+const DIRECT_LAN_PORT = 19876;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
 const MAX_TRANSFER_BYTES = 20 * 1024 * 1024;
 
@@ -216,16 +217,47 @@ function saveAccessCode(code: string): string {
   return digits;
 }
 
-function getLocalIp(): string {
+function isPrivateRfc1918Ip(ip: string): boolean {
+  if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1] || 0);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+function getLocalIps(): string[] {
   const nets = os.networkInterfaces();
+  const candidates: Array<{ ip: string; score: number }> = [];
+  const seen = new Set<string>();
+
   for (const name of Object.keys(nets)) {
-    for (const net of nets[name] || []) {
-      if (net.family === 'IPv4' && !net.internal) {
-        return net.address;
-      }
+    const virtualPenalty = /vethernet|wsl|hyper-v|virtualbox|vbox|vmware|loopback|isatap|teredo|npcap|docker|tailscale|zerotier/i.test(name) ? -40 : 0;
+    for (const netInfo of nets[name] || []) {
+      if (netInfo.family !== 'IPv4' || netInfo.internal) continue;
+      const ip = netInfo.address;
+      if (!ip || ip === '0.0.0.0' || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+      if (seen.has(ip)) continue;
+      seen.add(ip);
+      const rfcBonus = isPrivateRfc1918Ip(ip) ? 100 : 20;
+      const wifiEthBonus = /ethernet|wi-fi|wifi|wlan|lan/i.test(name) ? 15 : 0;
+      candidates.push({ ip, score: rfcBonus + wifiEthBonus + virtualPenalty });
     }
   }
-  return '127.0.0.1';
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.map((c) => c.ip);
+}
+
+function getLocalIp(): string {
+  const ips = getLocalIps();
+  return ips[0] || '127.0.0.1';
+}
+
+function ensureDirectFirewallRule(port: number): void {
+  if (process.platform !== 'win32' || port <= 0) return;
+  const cmd = `netsh advfirewall firewall show rule name="vDesk LAN Direct" >nul 2>&1 || netsh advfirewall firewall add rule name="vDesk LAN Direct" dir=in action=allow protocol=TCP localport=${port} >nul 2>&1`;
+  execFile('cmd.exe', ['/d', '/c', cmd], { windowsHide: true, timeout: 4000 }, () => {});
 }
 
 const MONITOR_PS_SCRIPT = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class VDeskDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }' -ErrorAction SilentlyContinue; try { [VDeskDpi]::SetProcessDPIAware() | Out-Null } catch {}; Add-Type -AssemblyName System.Windows.Forms; @([System.Windows.Forms.Screen]::AllScreens | Sort-Object @{Expression={if ($_.Primary) {0} else {1}}}, @{Expression={$_.Bounds.X}}, @{Expression={$_.Bounds.Y}}, DeviceName) | ForEach-Object -Begin {$i=0} -Process { [PSCustomObject]@{ index=$i; name=$_.DeviceName; width=$_.Bounds.Width; height=$_.Bounds.Height; primary=$_.Primary }; $i++ } | ConvertTo-Json -Compress`;
@@ -1313,9 +1345,9 @@ internal static class CaptureHelper
                                 rw = Math.Max(1, x2 - x1);
                                 rh = Math.Max(1, y2 - y1);
 
-                                // Split separated vertical dirty clusters (e.g. moving mouse cursor + taskbar/editor)
-                                // so separated regions never inflate into a full-screen keyframe.
-                                if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 58L)
+                                // Split separated vertical dirty clusters only when not already deferring
+                                // and when union coverage would be very large relative to the top cluster.
+                                if (!deferredDirtyPending && (long)rw * (long)rh * 100L >= (long)fw * (long)fh * 68L)
                                 {
                                     int bestWeight = -1;
                                     int bestY1 = -1;
@@ -1384,15 +1416,20 @@ internal static class CaptureHelper
 
                                     if (clusterCount > 1 && bestY1 >= 0 && bestMaxX >= bestMinX)
                                     {
-                                        x1 = Math.Max(0, ((bestMinX - 12) / 16) * 16);
-                                        y1 = Math.Max(0, ((bestY1 - 12) / 16) * 16);
-                                        x2 = Math.Min(fw, (((bestMaxX + 13) + 15) / 16) * 16);
-                                        y2 = Math.Min(fh, (((bestY2 + 13) + 15) / 16) * 16);
-                                        rx = x1;
-                                        ry = y1;
-                                        rw = Math.Max(1, x2 - x1);
-                                        rh = Math.Max(1, y2 - y1);
-                                        nextDeferred = true;
+                                        int cx1 = Math.Max(0, ((bestMinX - 12) / 16) * 16);
+                                        int cy1 = Math.Max(0, ((bestY1 - 12) / 16) * 16);
+                                        int cx2 = Math.Min(fw, (((bestMaxX + 13) + 15) / 16) * 16);
+                                        int cy2 = Math.Min(fh, (((bestY2 + 13) + 15) / 16) * 16);
+                                        int crw = Math.Max(1, cx2 - cx1);
+                                        int crh = Math.Max(1, cy2 - cy1);
+                                        if ((long)crw * (long)crh * 100L < (long)rw * (long)rh * 50L)
+                                        {
+                                            rx = cx1;
+                                            ry = cy1;
+                                            rw = crw;
+                                            rh = crh;
+                                            nextDeferred = true;
+                                        }
                                     }
                                 }
 
@@ -5380,6 +5417,168 @@ async function startSilentAgent(): Promise<void> {
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   let authWaitTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const machineIdBuf = Buffer.from(machineId, 'utf8');
+  let directWss: WebSocketServer | null = null;
+  let directPort = 0;
+  let directToken: string | null = null;
+  let directAdminWs: WebSocket | null = null;
+  let multiAdminActive = false;
+
+  interface DirectSessionHooks {
+    onDirectAttach: (dws: WebSocket) => void;
+    onDirectDetach: () => void;
+    onFrameAck: (ts: number, congested: boolean) => void;
+    onRemoteInput: (event: RemoteInputEvent) => void;
+    onSessionConfig: (msg: Record<string, unknown>) => void;
+    onRequestKeyframe: () => void;
+  }
+  let activeDirectHooks: DirectSessionHooks | null = null;
+
+  const closeDirectSession = () => {
+    directToken = null;
+    const old = directAdminWs;
+    directAdminWs = null;
+    if (old) {
+      try {
+        old.close(1000, 'Session ended');
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const startDirectLanServer = () => {
+    if (directWss) return;
+    const bindServer = (portToTry: number) => {
+      const server = new WebSocketServer({
+        host: '0.0.0.0',
+        port: portToTry,
+        perMessageDeflate: false,
+        maxPayload: 32 * 1024 * 1024,
+      });
+
+      server.once('listening', () => {
+        const addr = server.address();
+        if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+          directPort = addr.port;
+          logAgent('INFO', `Direct LAN WebSocket listening on 0.0.0.0:${directPort}`);
+          ensureDirectFirewallRule(directPort);
+        }
+      });
+
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        if (portToTry !== 0 && err.code === 'EADDRINUSE') {
+          try {
+            server.close();
+          } catch {
+            // ignore
+          }
+          directWss = null;
+          bindServer(0);
+        } else {
+          logAgent('WARN', `Direct LAN WebSocket error: ${err.message}`);
+        }
+      });
+
+      server.on('connection', (dws, req) => {
+        let providedToken = '';
+        try {
+          const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          providedToken = parsedUrl.searchParams.get('token') || '';
+        } catch {
+          providedToken = '';
+        }
+
+        if (!directToken || !providedToken || providedToken !== directToken || !activeStream || multiAdminActive) {
+          try {
+            dws.close(4003, 'Unauthorized direct session');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        try {
+          const sock = (dws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void; setKeepAlive?: (e: boolean, d: number) => void } })._socket;
+          sock?.setNoDelay?.(true);
+          sock?.setKeepAlive?.(true, 10000);
+        } catch {
+          // ignore
+        }
+
+        const prev = directAdminWs;
+        directAdminWs = dws;
+        if (prev && prev !== dws) {
+          try {
+            prev.close(4000, 'Replaced by newer direct connection');
+          } catch {
+            // ignore
+          }
+        }
+
+        logAgent('INFO', `Direct LAN admin attached from ${req.socket.remoteAddress || 'unknown'}`);
+        activeDirectHooks?.onDirectAttach(dws);
+
+        dws.on('message', (raw) => {
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          switch (msg.type) {
+            case 'admin:frame_ack':
+              activeDirectHooks?.onFrameAck(typeof msg.ts === 'number' ? msg.ts : 0, Boolean(msg.congested));
+              break;
+            case 'admin:input':
+              if (msg.event && typeof msg.event === 'object') {
+                activeDirectHooks?.onRemoteInput(msg.event as RemoteInputEvent);
+              }
+              break;
+            case 'admin:session_config':
+              activeDirectHooks?.onSessionConfig(msg);
+              break;
+            case 'admin:request_keyframe':
+              activeDirectHooks?.onRequestKeyframe();
+              break;
+            case 'admin:ping':
+              if (dws.readyState === WebSocket.OPEN) {
+                try {
+                  dws.send(JSON.stringify({ type: 'server:pong', ts: typeof msg.ts === 'number' ? msg.ts : 0 }));
+                } catch {
+                  // ignore
+                }
+              }
+              break;
+            default:
+              break;
+          }
+        });
+
+        dws.on('close', () => {
+          if (directAdminWs === dws) {
+            directAdminWs = null;
+            logAgent('INFO', 'Direct LAN admin disconnected; falling back to relay if session active');
+            activeDirectHooks?.onDirectDetach();
+          }
+        });
+
+        dws.on('error', () => {
+          if (directAdminWs === dws) {
+            directAdminWs = null;
+            activeDirectHooks?.onDirectDetach();
+          }
+        });
+      });
+
+      directWss = server;
+    };
+
+    bindServer(DIRECT_LAN_PORT);
+  };
+
+  startDirectLanServer();
   logAgent('INFO', `Agent starting (version=${AGENT_VERSION}, serverUrl=${serverUrl})`);
 
   const connect = () => {
@@ -5420,13 +5619,45 @@ async function startSilentAgent(): Promise<void> {
     let loggedFirstInputThisAttach = false;
     let consecutiveNullCaptures = 0;
     let streamBusy = false;
+    let pendingImmediateAfterBusy = false;
     let lastActivityAt = Date.now();
     let reconnectScheduled = false;
     let connectWaitTimer: ReturnType<typeof setTimeout> | null = null;
     let terminateFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const getStreamSocket = (): WebSocket => {
+      if (directAdminWs && directAdminWs.readyState === WebSocket.OPEN && !multiAdminActive) {
+        return directAdminWs;
+      }
+      return ws;
+    };
+
+    const isDirectActive = (): boolean => {
+      return Boolean(directAdminWs && directAdminWs.readyState === WebSocket.OPEN && !multiAdminActive);
+    };
+
+    const publishDirectEndpoints = () => {
+      if (multiAdminActive || directPort <= 0 || ws.readyState !== WebSocket.OPEN) return;
+      const ips = getLocalIps();
+      if (ips.length === 0) return;
+      if (!directToken) {
+        directToken = crypto.randomBytes(16).toString('hex');
+      }
+      const endpoints = ips.slice(0, 6).map((ip) => `${ip}:${directPort}`);
+      try {
+        ws.send(JSON.stringify({ type: 'agent:direct_endpoints', endpoints, token: directToken }));
+      } catch {
+        // ignore
+      }
+    };
+
     const cleanupTimers = () => {
       activeStream = false;
+      multiAdminActive = false;
+      closeDirectSession();
+      if (activeDirectHooks) {
+        activeDirectHooks = null;
+      }
       inFlightFrames = 0;
       inFlightBytes = 0;
       frameSentEntries.length = 0;
@@ -5437,6 +5668,7 @@ async function startSilentAgent(): Promise<void> {
       effectiveCongestion = 0;
       congestionHoldUntil = 0;
       streamBusy = false;
+      pendingImmediateAfterBusy = false;
       stopConsentPrompt();
       stopBorderOverlay();
       if (connectWaitTimer) clearTimeout(connectWaitTimer);
@@ -5496,6 +5728,10 @@ async function startSilentAgent(): Promise<void> {
     }, 15000);
 
     const getWanHighRtt = (): boolean => {
+      if (isDirectActive() && smoothedRttMs < 50) {
+        wanHighRttActive = false;
+        return false;
+      }
       if (!wanHighRttActive && smoothedRttMs >= 155) {
         wanHighRttActive = true;
       } else if (wanHighRttActive && smoothedRttMs < 110) {
@@ -5506,57 +5742,63 @@ async function startSilentAgent(): Promise<void> {
 
     const getCongestionLevel = (): number => {
       const now = Date.now();
-      const baseFloor = Math.max(30, baselineRttMs ?? smoothedRttMs);
+      const sock = getStreamSocket();
+      const baseFloor = Math.max(isDirectActive() ? 5 : 30, baselineRttMs ?? smoothedRttMs);
       const rttBloatMs = Math.max(0, smoothedRttMs - baseFloor);
       let instant = 0;
-      if (ws.bufferedAmount > 224 * 1024 || rttBloatMs > 250 || smoothedRttMs > 1100) {
+      if (sock.bufferedAmount > 256 * 1024 || rttBloatMs > 280 || smoothedRttMs > 1200) {
         instant = 2;
       } else if (
-        ws.bufferedAmount > 96 * 1024 ||
+        sock.bufferedAmount > 112 * 1024 ||
         now < serverCongestedUntil ||
-        rttBloatMs > 120 ||
-        smoothedRttMs > 700
+        rttBloatMs > 140 ||
+        smoothedRttMs > 780
       ) {
         instant = 1;
       }
       if (instant >= effectiveCongestion) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + (instant >= 2 ? 1300 : 1000);
+          congestionHoldUntil = now + (instant >= 2 ? 1200 : 900);
         }
       } else if (now >= congestionHoldUntil) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 900;
+          congestionHoldUntil = now + 800;
         }
       }
       return effectiveCongestion;
     };
 
     const getMaxInFlight = (curCongestion: number): number => {
-      if (curCongestion >= 2 || ws.bufferedAmount > 160 * 1024) return 1;
-      if (curCongestion === 1 || ws.bufferedAmount > 80 * 1024) return 2;
-      return smoothedRttMs >= 160 ? 3 : 2;
+      const sock = getStreamSocket();
+      if (curCongestion >= 2) return sock.bufferedAmount > 128 * 1024 ? 1 : 2;
+      if (curCongestion === 1 || sock.bufferedAmount > 80 * 1024) {
+        return Math.min(4, Math.max(2, Math.ceil(smoothedRttMs / 110)));
+      }
+      if (isDirectActive() && smoothedRttMs < 40) return 3;
+      return Math.min(7, Math.max(3, Math.ceil(smoothedRttMs / 55)));
     };
 
-    const canSendMoreInFlight = (curCongestion: number): boolean => {
-      const maxInFlight = getMaxInFlight(curCongestion);
+    const canSendMoreInFlight = (curCongestion: number, inputPriority = false): boolean => {
+      const maxInFlight = getMaxInFlight(curCongestion) + (inputPriority ? 1 : 0);
       if (inFlightFrames >= maxInFlight) return false;
       const maxBytes =
         curCongestion >= 2
-          ? 40 * 1024
+          ? inputPriority ? 128 * 1024 : 64 * 1024
           : curCongestion === 1
-            ? 72 * 1024
-            : smoothedRttMs >= 180
-              ? 140 * 1024
-              : 110 * 1024;
+            ? inputPriority ? 160 * 1024 : 112 * 1024
+            : smoothedRttMs >= 160
+              ? inputPriority ? 260 * 1024 : 210 * 1024
+              : inputPriority ? 180 * 1024 : 140 * 1024;
       return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
     let nextScheduledAt = 0;
 
     const scheduleNextFrame = (delayOverrideMs?: number) => {
-      if (!activeStream || ws.readyState !== WebSocket.OPEN) return;
+      const sock = getStreamSocket();
+      if (!activeStream || sock.readyState !== WebSocket.OPEN) return;
       if (streamTimer) {
         clearTimeout(streamTimer);
         streamTimer = null;
@@ -5568,7 +5810,7 @@ async function startSilentAgent(): Promise<void> {
       const maxInFlight = getMaxInFlight(curCongestion);
       const pacedIntervalMs =
         curCongestion === 0 && wanHighRtt
-          ? Math.max(minIntervalMs, Math.min(42, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
+          ? Math.max(minIntervalMs, Math.min(44, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
           : minIntervalMs;
       const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : pacedIntervalMs;
       nextScheduledAt = Date.now() + delayMs;
@@ -5576,12 +5818,13 @@ async function startSilentAgent(): Promise<void> {
       streamTimer = setTimeout(async () => {
         streamTimer = null;
         nextScheduledAt = 0;
-        if (!activeStream || ws.readyState !== WebSocket.OPEN || streamBusy) return;
+        const targetSock = getStreamSocket();
+        if (!activeStream || targetSock.readyState !== WebSocket.OPEN || streamBusy) return;
 
         // Bandwidth-delay-product pacing: pipeline small frames across high-RTT cloud relays while bounding total in-flight bytes
         const now = Date.now();
         const curCong = getCongestionLevel();
-        if (ws.bufferedAmount > 512 * 1024) {
+        if (targetSock.bufferedAmount > 512 * 1024) {
           scheduleNextFrame(35);
           return;
         }
@@ -5605,7 +5848,7 @@ async function startSilentAgent(): Promise<void> {
         const curMaxInFlight = getMaxInFlight(congestionLevel);
         const effectiveIntervalMs =
           congestionLevel === 0 && isWanHighRtt
-            ? Math.max(targetIntervalMs, Math.min(42, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
+            ? Math.max(targetIntervalMs, Math.min(44, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
             : targetIntervalMs;
 
         streamBusy = true;
@@ -5616,7 +5859,8 @@ async function startSilentAgent(): Promise<void> {
           const keyIntervalMs = allowDirtyFrames ? 30000 : 10000;
           const wantKey = forceNextKeyFrame || !allowDirtyFrames || captureStart - lastKeyFrameAt >= keyIntervalMs;
           const cap = await captureMonitorBinary(capturedMonitor, activeQuality, wantKey, congestionLevel, allowDirtyFrames, monW, isWanHighRtt);
-          if (!activeStream || ws.readyState !== WebSocket.OPEN) return;
+          const sendSock = getStreamSocket();
+          if (!activeStream || sendSock.readyState !== WebSocket.OPEN) return;
           if (capturedMonitor !== activeMonitorIndex) {
             rescheduleImmediately = true;
             return;
@@ -5624,7 +5868,7 @@ async function startSilentAgent(): Promise<void> {
 
           if (cap && cap.unchanged) {
             consecutiveNullCaptures = 0;
-            nextDelayOverride = congestionLevel > 0 ? 32 : 20;
+            nextDelayOverride = congestionLevel > 0 ? 28 : 16;
             return;
           }
 
@@ -5642,27 +5886,30 @@ async function startSilentAgent(): Promise<void> {
               lastKeyFrameAt = captureStart;
             }
 
+            const sendDirect = sendSock === directAdminWs;
+            const idLen = sendDirect ? machineIdBuf.length : 0;
             let pkt: Buffer;
             if (isFull) {
-              pkt = Buffer.allocUnsafe(23 + cap.jpegBuffer.length);
+              pkt = Buffer.allocUnsafe(23 + idLen + cap.jpegBuffer.length);
               pkt[0] = 0x41; // A
               pkt[1] = 0x4c; // L
               pkt[2] = 0x46; // F
               pkt[3] = 0x31; // 1
               pkt[4] = capturedMonitor & 0xff;
-              pkt.writeUInt16LE(0, 5);
+              pkt.writeUInt16LE(idLen, 5);
               pkt.writeUInt32LE(w >>> 0, 7);
               pkt.writeUInt32LE(h >>> 0, 11);
               pkt.writeDoubleLE(captureStart, 15);
-              cap.jpegBuffer.copy(pkt, 23);
+              if (idLen > 0) machineIdBuf.copy(pkt, 23);
+              cap.jpegBuffer.copy(pkt, 23 + idLen);
             } else {
-              pkt = Buffer.allocUnsafe(39 + cap.jpegBuffer.length);
+              pkt = Buffer.allocUnsafe(39 + idLen + cap.jpegBuffer.length);
               pkt[0] = 0x41; // A
               pkt[1] = 0x4c; // L
               pkt[2] = 0x46; // F
               pkt[3] = 0x32; // 2
               pkt[4] = capturedMonitor & 0xff;
-              pkt.writeUInt16LE(0, 5);
+              pkt.writeUInt16LE(idLen, 5);
               pkt.writeUInt32LE(w >>> 0, 7);
               pkt.writeUInt32LE(h >>> 0, 11);
               pkt.writeDoubleLE(captureStart, 15);
@@ -5670,14 +5917,15 @@ async function startSilentAgent(): Promise<void> {
               pkt.writeUInt32LE(ry >>> 0, 27);
               pkt.writeUInt32LE(rw >>> 0, 31);
               pkt.writeUInt32LE(rh >>> 0, 35);
-              cap.jpegBuffer.copy(pkt, 39);
+              if (idLen > 0) machineIdBuf.copy(pkt, 39);
+              cap.jpegBuffer.copy(pkt, 39 + idLen);
             }
 
             try {
-              ws.send(pkt, { binary: true });
+              sendSock.send(pkt, { binary: true });
               if (!loggedFirstFrameThisAttach) {
                 loggedFirstFrameThisAttach = true;
-                logAgent('INFO', `First session frame sent (${w}x${h}, isFull=${isFull}, bytes=${cap.jpegBuffer.length})`);
+                logAgent('INFO', `First session frame sent (${w}x${h}, isFull=${isFull}, bytes=${cap.jpegBuffer.length}, direct=${sendDirect})`);
               }
               lastFrameSentAt = Date.now();
               frameSentEntries.push({ ts: captureStart, bytes: pkt.length });
@@ -5701,18 +5949,182 @@ async function startSilentAgent(): Promise<void> {
           nextDelayOverride = 50;
         } finally {
           streamBusy = false;
-          if (activeStream && ws.readyState === WebSocket.OPEN) {
+          const postSock = getStreamSocket();
+          if (activeStream && postSock.readyState === WebSocket.OPEN) {
             if (rescheduleImmediately) {
+              pendingImmediateAfterBusy = false;
               scheduleNextFrame(0);
+            } else if (pendingImmediateAfterBusy) {
+              pendingImmediateAfterBusy = false;
+              scheduleNextFrame(4);
             } else if (nextDelayOverride !== null) {
               scheduleNextFrame(nextDelayOverride);
             } else {
               const elapsed = Date.now() - captureStart;
               scheduleNextFrame(Math.max(2, effectiveIntervalMs - elapsed));
             }
+          } else {
+            pendingImmediateAfterBusy = false;
           }
         }
       }, delayMs);
+    };
+
+    const handleFrameAckMsg = (ackTs: number, ackCongested: boolean) => {
+      let rttSample: number | null = null;
+      if (ackTs > 1e12) {
+        rttSample = Math.max(2, Math.min(2500, Date.now() - ackTs));
+        while (frameSentEntries.length > 0 && frameSentEntries[0].ts <= ackTs) {
+          const acked = frameSentEntries.shift();
+          if (acked) inFlightBytes = Math.max(0, inFlightBytes - acked.bytes);
+        }
+        inFlightFrames = frameSentEntries.length;
+      } else {
+        const popped = frameSentEntries.shift();
+        if (popped) {
+          inFlightBytes = Math.max(0, inFlightBytes - popped.bytes);
+          rttSample = Math.max(2, Math.min(2500, Date.now() - popped.ts));
+        }
+        inFlightFrames = frameSentEntries.length;
+      }
+      if (rttSample !== null) {
+        if (baselineRttMs === null) {
+          baselineRttMs = rttSample;
+          smoothedRttMs = rttSample;
+        } else {
+          baselineRttMs =
+            rttSample < baselineRttMs
+              ? baselineRttMs * 0.65 + rttSample * 0.35
+              : Math.min(600, baselineRttMs + 0.4);
+          smoothedRttMs = Math.round(smoothedRttMs * 0.72 + rttSample * 0.28);
+        }
+        const nowRtt = Date.now();
+        if (nowRtt - lastRttReportAt >= 900 && ws.readyState === WebSocket.OPEN) {
+          lastRttReportAt = nowRtt;
+          ws.send(JSON.stringify({ type: 'agent:session_rtt', rttMs: smoothedRttMs }));
+        }
+      }
+      if (ackCongested) {
+        serverCongestedUntil = Math.max(serverCongestedUntil, Date.now() + 900);
+      }
+      const curCongestion = getCongestionLevel();
+      if (activeStream && !streamBusy && !streamTimer && canSendMoreInFlight(curCongestion)) {
+        const elapsed = Date.now() - lastFrameSentAt;
+        const mon = monitors[activeMonitorIndex] || monitors[0];
+        const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, getWanHighRtt());
+        const remaining = Math.max(0, minIntervalMs - elapsed);
+        scheduleNextFrame(remaining);
+      }
+    };
+
+    const handleSessionConfigMsg = (cfg: Record<string, unknown>) => {
+      let changed = false;
+      if (typeof cfg.monitorIndex === 'number' && cfg.monitorIndex !== activeMonitorIndex) {
+        activeMonitorIndex = cfg.monitorIndex;
+        updateBorderOverlay(activeMonitorIndex);
+        changed = true;
+      }
+      if (typeof cfg.quality === 'string' && cfg.quality !== activeQuality) {
+        activeQuality = cfg.quality as QualityPreset;
+        changed = true;
+      }
+      if (typeof cfg.allowDirty === 'boolean' && cfg.allowDirty !== allowDirtyFrames) {
+        allowDirtyFrames = cfg.allowDirty;
+        changed = true;
+      }
+      if (typeof cfg.multiAdmin === 'boolean' && cfg.multiAdmin !== multiAdminActive) {
+        multiAdminActive = cfg.multiAdmin;
+        if (multiAdminActive) {
+          closeDirectSession();
+          changed = true;
+        } else if (activeStream) {
+          publishDirectEndpoints();
+        }
+      }
+      if (changed) {
+        inFlightFrames = 0;
+        inFlightBytes = 0;
+        frameSentEntries.length = 0;
+        forceNextKeyFrame = true;
+        if (activeStream && !streamBusy) {
+          scheduleNextFrame(0);
+        }
+      }
+    };
+
+    const handleKeyframeRequestMsg = () => {
+      forceNextKeyFrame = true;
+      if (getStreamSocket().bufferedAmount < 512 * 1024) {
+        inFlightFrames = 0;
+        inFlightBytes = 0;
+        frameSentEntries.length = 0;
+        if (activeStream && !streamBusy) {
+          scheduleNextFrame(0);
+        }
+      }
+    };
+
+    const handleInputMsg = (event: RemoteInputEvent) => {
+      if (!loggedFirstInputThisAttach) {
+        loggedFirstInputThisAttach = true;
+        logAgent('INFO', `First remote input received (type=${event.type})`);
+      }
+      handleRemoteInput(event, monitors, (text) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'agent:clipboard', text }));
+        }
+      });
+      if (!activeStream) return;
+      const isActionInput = event.type !== 'mousemove';
+      if (streamBusy) {
+        if (isActionInput) pendingImmediateAfterBusy = true;
+        return;
+      }
+      const nowTs = Date.now();
+      const targetSock = getStreamSocket();
+      const curCong = getCongestionLevel();
+      if (
+        canSendMoreInFlight(curCong, isActionInput) &&
+        targetSock.bufferedAmount < 128 * 1024 &&
+        (isActionInput || (nowTs >= serverCongestedUntil && nextScheduledAt - nowTs > 18))
+      ) {
+        scheduleNextFrame(isActionInput ? 4 : 12);
+      }
+    };
+
+    activeDirectHooks = {
+      onDirectAttach: () => {
+        inFlightFrames = 0;
+        inFlightBytes = 0;
+        frameSentEntries.length = 0;
+        baselineRttMs = null;
+        smoothedRttMs = 10;
+        lastRttReportAt = 0;
+        wanHighRttActive = false;
+        effectiveCongestion = 0;
+        congestionHoldUntil = 0;
+        serverCongestedUntil = 0;
+        forceNextKeyFrame = true;
+        if (activeStream) {
+          scheduleNextFrame(0);
+        }
+      },
+      onDirectDetach: () => {
+        inFlightFrames = 0;
+        inFlightBytes = 0;
+        frameSentEntries.length = 0;
+        baselineRttMs = null;
+        smoothedRttMs = 120;
+        lastRttReportAt = 0;
+        forceNextKeyFrame = true;
+        if (activeStream && ws.readyState === WebSocket.OPEN) {
+          scheduleNextFrame(0);
+        }
+      },
+      onFrameAck: handleFrameAckMsg,
+      onRemoteInput: handleInputMsg,
+      onSessionConfig: handleSessionConfigMsg,
+      onRequestKeyframe: handleKeyframeRequestMsg,
     };
 
     ws.on('pong', () => {
@@ -5848,7 +6260,7 @@ async function startSilentAgent(): Promise<void> {
           thumbTimer = setInterval(() => void emitThumb(), config.thumbnailIntervalMs || 10000);
           if (streamWatchdogTimer) clearInterval(streamWatchdogTimer);
           streamWatchdogTimer = setInterval(() => {
-            if (activeStream && !streamBusy && !streamTimer && ws.readyState === WebSocket.OPEN) {
+            if (activeStream && !streamBusy && !streamTimer && getStreamSocket().readyState === WebSocket.OPEN) {
               scheduleNextFrame(0);
             }
           }, 800);
@@ -5859,10 +6271,30 @@ async function startSilentAgent(): Promise<void> {
           activeMonitorIndex = Number(msg.monitorIndex || 0);
           activeQuality = (msg.quality as QualityPreset) || 'balanced';
           allowDirtyFrames = typeof msg.allowDirty === 'boolean' ? msg.allowDirty : true;
+          multiAdminActive = Boolean(msg.multiAdmin);
+          if (multiAdminActive) closeDirectSession();
           const requireConsent = Boolean(msg.requireConsent);
           const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
           const adminName = typeof msg.adminName === 'string' ? msg.adminName : 'Administrador';
-          logAgent('INFO', `Session attach received (admin=${adminName}, monitor=${activeMonitorIndex}, quality=${activeQuality}, allowDirty=${allowDirtyFrames}, consent=${requireConsent})`);
+          logAgent('INFO', `Session attach received (admin=${adminName}, monitor=${activeMonitorIndex}, quality=${activeQuality}, allowDirty=${allowDirtyFrames}, consent=${requireConsent}, multiAdmin=${multiAdminActive})`);
+
+          const startActiveStreaming = () => {
+            inFlightFrames = 0;
+            inFlightBytes = 0;
+            frameSentEntries.length = 0;
+            baselineRttMs = null;
+            wanHighRttActive = false;
+            forceNextKeyFrame = true;
+            loggedFirstFrameThisAttach = false;
+            loggedFirstInputThisAttach = false;
+            consecutiveNullCaptures = 0;
+            pendingImmediateAfterBusy = false;
+            activeStream = true;
+            updateTrayState('session', adminName);
+            startBorderOverlay(activeMonitorIndex);
+            publishDirectEndpoints();
+            scheduleNextFrame(0);
+          };
 
           if (requireConsent && sessionId) {
             startConsentPrompt(sessionId, adminName, (accepted, reason) => {
@@ -5876,77 +6308,23 @@ async function startSilentAgent(): Promise<void> {
                 })
               );
               if (accepted) {
-                inFlightFrames = 0;
-                inFlightBytes = 0;
-                frameSentEntries.length = 0;
-                baselineRttMs = null;
-                wanHighRttActive = false;
-                forceNextKeyFrame = true;
-                loggedFirstFrameThisAttach = false;
-                loggedFirstInputThisAttach = false;
-                consecutiveNullCaptures = 0;
-                activeStream = true;
-                updateTrayState('session', adminName);
-                startBorderOverlay(activeMonitorIndex);
-                scheduleNextFrame(0);
+                startActiveStreaming();
               }
             });
           } else {
             stopConsentPrompt();
-            inFlightFrames = 0;
-            inFlightBytes = 0;
-            frameSentEntries.length = 0;
-            baselineRttMs = null;
-            wanHighRttActive = false;
-            forceNextKeyFrame = true;
-            loggedFirstFrameThisAttach = false;
-            loggedFirstInputThisAttach = false;
-            consecutiveNullCaptures = 0;
-            activeStream = true;
-            updateTrayState('session', adminName);
-            startBorderOverlay(activeMonitorIndex);
-            scheduleNextFrame(0);
+            startActiveStreaming();
           }
           break;
         }
 
         case 'server:session_config': {
-          let changed = false;
-          if (typeof msg.monitorIndex === 'number' && msg.monitorIndex !== activeMonitorIndex) {
-            activeMonitorIndex = msg.monitorIndex;
-            updateBorderOverlay(activeMonitorIndex);
-            changed = true;
-          }
-          if (typeof msg.quality === 'string' && msg.quality !== activeQuality) {
-            activeQuality = msg.quality as QualityPreset;
-            changed = true;
-          }
-          if (typeof msg.allowDirty === 'boolean' && msg.allowDirty !== allowDirtyFrames) {
-            allowDirtyFrames = msg.allowDirty;
-            changed = true;
-          }
-          if (changed) {
-            inFlightFrames = 0;
-            inFlightBytes = 0;
-            frameSentEntries.length = 0;
-            forceNextKeyFrame = true;
-            if (activeStream && !streamBusy) {
-              scheduleNextFrame(0);
-            }
-          }
+          handleSessionConfigMsg(msg);
           break;
         }
 
         case 'server:request_keyframe': {
-          forceNextKeyFrame = true;
-          if (ws.bufferedAmount < 512 * 1024) {
-            inFlightFrames = 0;
-            inFlightBytes = 0;
-            frameSentEntries.length = 0;
-            if (activeStream && !streamBusy) {
-              scheduleNextFrame(0);
-            }
-          }
+          handleKeyframeRequestMsg();
           break;
         }
 
@@ -5957,51 +6335,7 @@ async function startSilentAgent(): Promise<void> {
         }
 
         case 'server:frame_ack': {
-          const ackTs = typeof msg.ts === 'number' ? msg.ts : 0;
-          let rttSample: number | null = null;
-          if (ackTs > 1e12) {
-            rttSample = Math.max(2, Math.min(2500, Date.now() - ackTs));
-            while (frameSentEntries.length > 0 && frameSentEntries[0].ts <= ackTs) {
-              const acked = frameSentEntries.shift();
-              if (acked) inFlightBytes = Math.max(0, inFlightBytes - acked.bytes);
-            }
-            inFlightFrames = frameSentEntries.length;
-          } else {
-            const popped = frameSentEntries.shift();
-            if (popped) {
-              inFlightBytes = Math.max(0, inFlightBytes - popped.bytes);
-              rttSample = Math.max(2, Math.min(2500, Date.now() - popped.ts));
-            }
-            inFlightFrames = frameSentEntries.length;
-          }
-          if (rttSample !== null) {
-            if (baselineRttMs === null) {
-              baselineRttMs = rttSample;
-              smoothedRttMs = rttSample;
-            } else {
-              baselineRttMs =
-                rttSample < baselineRttMs
-                  ? baselineRttMs * 0.65 + rttSample * 0.35
-                  : Math.min(600, baselineRttMs + 0.4);
-              smoothedRttMs = Math.round(smoothedRttMs * 0.72 + rttSample * 0.28);
-            }
-            const nowRtt = Date.now();
-            if (nowRtt - lastRttReportAt >= 900 && ws.readyState === WebSocket.OPEN) {
-              lastRttReportAt = nowRtt;
-              ws.send(JSON.stringify({ type: 'agent:session_rtt', rttMs: smoothedRttMs }));
-            }
-          }
-          if (msg.congested === true) {
-            serverCongestedUntil = Math.max(serverCongestedUntil, Date.now() + 900);
-          }
-          const curCongestion = getCongestionLevel();
-          if (activeStream && !streamBusy && !streamTimer && canSendMoreInFlight(curCongestion)) {
-            const elapsed = Date.now() - lastFrameSentAt;
-            const mon = monitors[activeMonitorIndex] || monitors[0];
-            const { minIntervalMs } = getQualityParams(activeQuality, mon?.width || 1920, curCongestion, getWanHighRtt());
-            const remaining = Math.max(0, minIntervalMs - elapsed);
-            scheduleNextFrame(remaining);
-          }
+          handleFrameAckMsg(typeof msg.ts === 'number' ? msg.ts : 0, msg.congested === true);
           break;
         }
 
@@ -6009,6 +6343,9 @@ async function startSilentAgent(): Promise<void> {
           logAgent('INFO', 'Session detach received; stopping capture stream');
           stopConsentPrompt();
           activeStream = false;
+          multiAdminActive = false;
+          pendingImmediateAfterBusy = false;
+          closeDirectSession();
           inFlightFrames = 0;
           inFlightBytes = 0;
           frameSentEntries.length = 0;
@@ -6022,26 +6359,7 @@ async function startSilentAgent(): Promise<void> {
         case 'server:input': {
           const event = msg.event as RemoteInputEvent;
           if (event) {
-            if (!loggedFirstInputThisAttach) {
-              loggedFirstInputThisAttach = true;
-              logAgent('INFO', `First remote input received (type=${event.type})`);
-            }
-            handleRemoteInput(event, monitors, (text) => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'agent:clipboard', text }));
-              }
-            });
-            const nowTs = Date.now();
-            if (
-              activeStream &&
-              !streamBusy &&
-              canSendMoreInFlight(getCongestionLevel()) &&
-              ws.bufferedAmount < 96 * 1024 &&
-              nowTs >= serverCongestedUntil &&
-              nextScheduledAt - nowTs > 24
-            ) {
-              scheduleNextFrame(14);
-            }
+            handleInputMsg(event);
           }
           break;
         }
@@ -6329,6 +6647,13 @@ async function startSilentAgent(): Promise<void> {
   };
 
   const cleanupAll = () => {
+    closeDirectSession();
+    try {
+      directWss?.close();
+    } catch {
+      // ignore
+    }
+    directWss = null;
     try {
       instanceLockServer.close();
     } catch {

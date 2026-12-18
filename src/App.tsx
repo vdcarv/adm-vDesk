@@ -78,12 +78,51 @@ export default function App() {
   const [sessionError, setSessionError] = useState<string | null>(null);
 
   const adminWsRef = useRef<WebSocket | null>(null);
+  const directSessionWsRef = useRef<{ machineId: string; ws: WebSocket } | null>(null);
+  const directProbeCancelsRef = useRef<Array<() => void>>([]);
   const frameHandlerRef = useRef<((pkt: BinaryFramePacket) => void) | null>(null);
   const pendingBinaryFrameRef = useRef<BinaryFramePacket | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const activeSessionMonitorRef = useRef<number>(0);
   const activeSessionQualityRef = useRef<QualityPreset>('balanced');
   const activeSectionRef = useRef<NavSection>('grid');
+
+  const closeDirectSession = useCallback(() => {
+    for (const cancel of directProbeCancelsRef.current) {
+      try {
+        cancel();
+      } catch {
+        // ignore
+      }
+    }
+    directProbeCancelsRef.current = [];
+    const cur = directSessionWsRef.current;
+    directSessionWsRef.current = null;
+    if (cur) {
+      try {
+        cur.ws.onclose = null;
+        cur.ws.onerror = null;
+        cur.ws.close(1000, 'Direct session closed');
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const getSessionTransport = useCallback((machineId: string | null): WebSocket | null => {
+    if (
+      machineId &&
+      directSessionWsRef.current &&
+      directSessionWsRef.current.machineId === machineId &&
+      directSessionWsRef.current.ws.readyState === WebSocket.OPEN
+    ) {
+      return directSessionWsRef.current.ws;
+    }
+    if (adminWsRef.current && adminWsRef.current.readyState === WebSocket.OPEN) {
+      return adminWsRef.current;
+    }
+    return null;
+  }, []);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionMachineId;
@@ -163,6 +202,49 @@ export default function App() {
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     const textDecoder = new TextDecoder('utf-8');
 
+    const handleBinaryFrameBuffer = (buf: ArrayBuffer) => {
+      if (buf.byteLength <= 23) return;
+      const bytes = new Uint8Array(buf);
+      if (bytes[0] !== 0x41 || bytes[1] !== 0x4c || bytes[2] !== 0x46 || (bytes[3] !== 0x31 && bytes[3] !== 0x32)) {
+        return;
+      }
+      const isDelta = bytes[3] === 0x32;
+      const hdrLen = isDelta ? 39 : 23;
+      if (bytes.length <= hdrLen) return;
+      const view = new DataView(buf);
+      const idLen = view.getUint16(5, true);
+      const jpegOff = hdrLen + idLen;
+      if (jpegOff >= bytes.length) return;
+      const width = view.getUint32(7, true);
+      const height = view.getUint32(11, true);
+      const timestamp = view.getFloat64(15, true);
+      const rx = isDelta ? view.getUint32(23, true) : 0;
+      const ry = isDelta ? view.getUint32(27, true) : 0;
+      const rw = isDelta ? view.getUint32(31, true) : width;
+      const rh = isDelta ? view.getUint32(35, true) : height;
+      const machineId = textDecoder.decode(bytes.subarray(hdrLen, jpegOff));
+      if (machineId && machineId === activeSessionIdRef.current) {
+        const pkt: BinaryFramePacket = {
+          machineId,
+          monitorIndex: bytes[4],
+          width,
+          height,
+          rx,
+          ry,
+          rw,
+          rh,
+          isFull: !isDelta,
+          timestamp,
+          jpegBytes: bytes.subarray(jpegOff),
+        };
+        if (frameHandlerRef.current) {
+          frameHandlerRef.current(pkt);
+        } else if (pkt.isFull || !pendingBinaryFrameRef.current || pendingBinaryFrameRef.current.machineId !== machineId) {
+          pendingBinaryFrameRef.current = pkt;
+        }
+      }
+    };
+
     const connectAdminWs = () => {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -186,47 +268,7 @@ export default function App() {
 
       ws.onmessage = (evt) => {
         if (evt.data instanceof ArrayBuffer) {
-          const buf = evt.data;
-          if (buf.byteLength <= 23) return;
-          const bytes = new Uint8Array(buf);
-          if (bytes[0] !== 0x41 || bytes[1] !== 0x4c || bytes[2] !== 0x46 || (bytes[3] !== 0x31 && bytes[3] !== 0x32)) {
-            return;
-          }
-          const isDelta = bytes[3] === 0x32;
-          const hdrLen = isDelta ? 39 : 23;
-          if (bytes.length <= hdrLen) return;
-          const view = new DataView(buf);
-          const idLen = view.getUint16(5, true);
-          const jpegOff = hdrLen + idLen;
-          if (jpegOff >= bytes.length) return;
-          const width = view.getUint32(7, true);
-          const height = view.getUint32(11, true);
-          const timestamp = view.getFloat64(15, true);
-          const rx = isDelta ? view.getUint32(23, true) : 0;
-          const ry = isDelta ? view.getUint32(27, true) : 0;
-          const rw = isDelta ? view.getUint32(31, true) : width;
-          const rh = isDelta ? view.getUint32(35, true) : height;
-          const machineId = textDecoder.decode(bytes.subarray(hdrLen, jpegOff));
-          if (machineId && machineId === activeSessionIdRef.current) {
-            const pkt: BinaryFramePacket = {
-              machineId,
-              monitorIndex: bytes[4],
-              width,
-              height,
-              rx,
-              ry,
-              rw,
-              rh,
-              isFull: !isDelta,
-              timestamp,
-              jpegBytes: bytes.subarray(jpegOff),
-            };
-            if (frameHandlerRef.current) {
-              frameHandlerRef.current(pkt);
-            } else if (pkt.isFull || !pendingBinaryFrameRef.current || pendingBinaryFrameRef.current.machineId !== machineId) {
-              pendingBinaryFrameRef.current = pkt;
-            }
-          }
+          handleBinaryFrameBuffer(evt.data);
           return;
         }
 
@@ -332,8 +374,100 @@ export default function App() {
             setProcessListResult(msg as unknown as RemoteProcessListResult);
             break;
           }
+          case 'session:direct_endpoints': {
+            if (window.location.protocol !== 'http:') break;
+            const targetMachineId = String(msg.machineId || '');
+            const endpoints = Array.isArray(msg.endpoints)
+              ? msg.endpoints.filter((e): e is string => typeof e === 'string' && e.length > 0)
+              : [];
+            const directToken = typeof msg.token === 'string' ? msg.token : '';
+            if (!targetMachineId || targetMachineId !== activeSessionIdRef.current || endpoints.length === 0 || !directToken) {
+              break;
+            }
+
+            closeDirectSession();
+            let settled = false;
+            const probes: WebSocket[] = [];
+            const abortTimers: number[] = [];
+
+            const cleanupProbe = (probe: WebSocket) => {
+              try {
+                probe.onopen = null;
+                probe.onmessage = null;
+                probe.onerror = null;
+                probe.onclose = null;
+                if (probe.readyState === WebSocket.CONNECTING || probe.readyState === WebSocket.OPEN) {
+                  probe.close(1000, 'Probe cancelled');
+                }
+              } catch {
+                // ignore
+              }
+            };
+
+            const masterCancel = () => {
+              settled = true;
+              for (const t of abortTimers) window.clearTimeout(t);
+              for (const p of probes) cleanupProbe(p);
+            };
+            directProbeCancelsRef.current.push(masterCancel);
+
+            const globalTimer = window.setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                for (const p of probes) cleanupProbe(p);
+              }
+            }, 1250);
+            abortTimers.push(globalTimer);
+
+            for (const ep of endpoints.slice(0, 6)) {
+              let probe: WebSocket;
+              try {
+                probe = new WebSocket(`ws://${ep}/?token=${encodeURIComponent(directToken)}`);
+                probe.binaryType = 'arraybuffer';
+              } catch {
+                continue;
+              }
+              probes.push(probe);
+
+              probe.onopen = () => {
+                if (settled || disposed || activeSessionIdRef.current !== targetMachineId) {
+                  cleanupProbe(probe);
+                  return;
+                }
+                settled = true;
+                for (const t of abortTimers) window.clearTimeout(t);
+                for (const other of probes) {
+                  if (other !== probe) cleanupProbe(other);
+                }
+                directProbeCancelsRef.current = [];
+                directSessionWsRef.current = { machineId: targetMachineId, ws: probe };
+
+                probe.onmessage = (directEvt) => {
+                  if (directEvt.data instanceof ArrayBuffer) {
+                    handleBinaryFrameBuffer(directEvt.data);
+                  }
+                };
+                probe.onclose = () => {
+                  if (directSessionWsRef.current?.ws === probe) {
+                    directSessionWsRef.current = null;
+                  }
+                };
+                probe.onerror = () => {
+                  if (directSessionWsRef.current?.ws === probe) {
+                    directSessionWsRef.current = null;
+                  }
+                };
+              };
+
+              probe.onerror = () => {
+                if (!settled) cleanupProbe(probe);
+              };
+            }
+            break;
+          }
           case 'session:ended':
           case 'session:error': {
+            closeDirectSession();
             activeSessionIdRef.current = null;
             pendingBinaryFrameRef.current = null;
             setConsentPending(false);
@@ -372,6 +506,7 @@ export default function App() {
       disposed = true;
       if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      closeDirectSession();
       try {
         adminWsRef.current?.close();
       } catch {
@@ -379,7 +514,7 @@ export default function App() {
       }
       adminWsRef.current = null;
     };
-  }, [token, admin, loadInitialData, authFetch]);
+  }, [token, admin, loadInitialData, authFetch, closeDirectSession]);
 
   const handleAuthenticated = (newToken: string, newAdmin: AdminUser) => {
     setNeedsSetup(false);
@@ -388,6 +523,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    closeDirectSession();
     activeSessionIdRef.current = null;
     adminWsRef.current?.close();
     setToken(null);
@@ -399,6 +535,7 @@ export default function App() {
 
   const handleConnectMachine = (machine: MachineRecord, requireConsent?: boolean) => {
     if (!adminWsRef.current || adminWsRef.current.readyState !== WebSocket.OPEN) return;
+    closeDirectSession();
     setSessionError(null);
     setConsentPending(false);
     setLatestFrame(null);
@@ -469,6 +606,7 @@ export default function App() {
   };
 
   const handleDisconnectSession = () => {
+    closeDirectSession();
     if (activeSessionMachineId && adminWsRef.current?.readyState === WebSocket.OPEN) {
       adminWsRef.current.send(
         JSON.stringify({
@@ -500,8 +638,9 @@ export default function App() {
   );
 
   const handleSendInput = (event: RemoteInputEvent) => {
-    if (!activeSessionMachineId || adminWsRef.current?.readyState !== WebSocket.OPEN) return;
-    adminWsRef.current.send(
+    const sock = getSessionTransport(activeSessionMachineId);
+    if (!activeSessionMachineId || !sock) return;
+    sock.send(
       JSON.stringify({
         type: 'admin:input',
         machineId: activeSessionMachineId,
@@ -513,15 +652,18 @@ export default function App() {
   const handleUpdateSessionConfig = (monitorIndex: number, quality: QualityPreset) => {
     activeSessionMonitorRef.current = monitorIndex;
     activeSessionQualityRef.current = quality;
-    if (!activeSessionMachineId || adminWsRef.current?.readyState !== WebSocket.OPEN) return;
-    adminWsRef.current.send(
-      JSON.stringify({
-        type: 'admin:session_config',
-        machineId: activeSessionMachineId,
-        monitorIndex,
-        quality,
-      })
-    );
+    const sock = getSessionTransport(activeSessionMachineId);
+    if (!activeSessionMachineId || !sock) return;
+    const payload = JSON.stringify({
+      type: 'admin:session_config',
+      machineId: activeSessionMachineId,
+      monitorIndex,
+      quality,
+    });
+    sock.send(payload);
+    if (adminWsRef.current && adminWsRef.current !== sock && adminWsRef.current.readyState === WebSocket.OPEN) {
+      adminWsRef.current.send(payload);
+    }
   };
 
   const handleRegisterFrameHandler = useCallback(
@@ -536,29 +678,37 @@ export default function App() {
     []
   );
 
-  const handleFrameAck = useCallback((machineId: string, ts: number, congested?: boolean) => {
-    if (adminWsRef.current?.readyState === WebSocket.OPEN) {
-      adminWsRef.current.send(
-        JSON.stringify({
-          type: 'admin:frame_ack',
-          machineId,
-          ts,
-          congested: Boolean(congested),
-        })
-      );
-    }
-  }, []);
+  const handleFrameAck = useCallback(
+    (machineId: string, ts: number, congested?: boolean) => {
+      const sock = getSessionTransport(machineId);
+      if (sock) {
+        sock.send(
+          JSON.stringify({
+            type: 'admin:frame_ack',
+            machineId,
+            ts,
+            congested: Boolean(congested),
+          })
+        );
+      }
+    },
+    [getSessionTransport]
+  );
 
-  const handleRequestKeyframe = useCallback((machineId: string) => {
-    if (adminWsRef.current?.readyState === WebSocket.OPEN) {
-      adminWsRef.current.send(
-        JSON.stringify({
-          type: 'admin:request_keyframe',
-          machineId,
-        })
-      );
-    }
-  }, []);
+  const handleRequestKeyframe = useCallback(
+    (machineId: string) => {
+      const sock = getSessionTransport(machineId);
+      if (sock) {
+        sock.send(
+          JSON.stringify({
+            type: 'admin:request_keyframe',
+            machineId,
+          })
+        );
+      }
+    },
+    [getSessionTransport]
+  );
 
   const handleBatchAction = (
     machineIds: string[],

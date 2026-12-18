@@ -500,6 +500,7 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           monitorIndex: resumeMonitorIndex,
           quality: resumeQuality,
           allowDirty: computeAllowDirty(newAgentConn),
+          multiAdmin: newAgentConn.activeAdmins.size > 1,
           requireConsent: false,
         });
       }
@@ -567,10 +568,12 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           setMachineStatus(authenticatedMachineId, 'in_session');
 
           const allowDirty = computeAllowDirty(agentConn);
-          if (!allowDirty) {
+          const multiAdmin = agentConn.activeAdmins.size > 1;
+          if (!allowDirty || multiAdmin) {
             safeSend(agentConn.socket, {
               type: 'server:session_config',
-              allowDirty: false,
+              allowDirty,
+              multiAdmin,
             });
           }
 
@@ -651,6 +654,28 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
               machineId: authenticatedMachineId,
               text,
             });
+          }
+        }
+        break;
+      }
+
+      case 'agent:direct_endpoints': {
+        if (agentConn.activeAdmins.size !== 1) break;
+        const endpoints = Array.isArray(msg.endpoints)
+          ? msg.endpoints.filter((e): e is string => typeof e === 'string' && e.length > 0 && e.length <= 64).slice(0, 6)
+          : [];
+        const directToken = typeof msg.token === 'string' ? msg.token : '';
+        if (endpoints.length > 0 && directToken) {
+          for (const adminConnId of agentConn.activeAdmins) {
+            const adminConn = admins.get(adminConnId);
+            if (adminConn) {
+              safeSend(adminConn.socket, {
+                type: 'session:direct_endpoints',
+                machineId: authenticatedMachineId,
+                endpoints,
+                token: directToken,
+              });
+            }
           }
         }
         break;
@@ -914,6 +939,7 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
             monitorIndex,
             quality,
             allowDirty: computeAllowDirty(agentConn) && adminConn.binaryFrames,
+            multiAdmin: agentConn.activeAdmins.size > 0,
             adminName: adminConn.admin.name,
             requireConsent: true,
           });
@@ -934,6 +960,7 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
           monitorIndex,
           quality,
           allowDirty: computeAllowDirty(agentConn),
+          multiAdmin: agentConn.activeAdmins.size > 1,
           adminName: adminConn.admin.name,
           requireConsent: false,
         });
@@ -973,6 +1000,7 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
           monitorIndex: session.monitorIndex,
           quality: session.quality,
           allowDirty: computeAllowDirty(agentConn),
+          multiAdmin: agentConn.activeAdmins.size > 1,
         });
         break;
       }
@@ -1114,6 +1142,7 @@ function detachAdminFromMachine(adminConn: ConnectedAdmin, machineId: string): v
       safeSend(agentConn.socket, {
         type: 'server:session_config',
         allowDirty: computeAllowDirty(agentConn),
+        multiAdmin: agentConn.activeAdmins.size > 1,
       });
     }
   }

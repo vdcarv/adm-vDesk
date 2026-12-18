@@ -162,6 +162,10 @@ if (-not $running) {
   Start-Process wscript.exe -ArgumentList ($q + $vbsPath + $q) -WorkingDirectory $dir
 }
 try {
+  Start-Process netsh.exe -ArgumentList 'advfirewall firewall delete rule name="vDesk LAN Direct"' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+  Start-Process netsh.exe -ArgumentList 'advfirewall firewall add rule name="vDesk LAN Direct" dir=in action=allow protocol=TCP localport=19876' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+} catch {}
+try {
   $wsShell = New-Object -ComObject WScript.Shell
   $progDir = Join-Path ([Environment]::GetFolderPath("Programs")) "vDesk"
   New-Item -ItemType Directory -Force -Path $progDir | Out-Null
