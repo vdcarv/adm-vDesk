@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.7.0';
+const AGENT_VERSION = '1.8.0';
 const BEACON_PORT = 41234;
 const DIRECT_LAN_PORT = 19876;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
@@ -241,7 +241,8 @@ function getLocalIps(): string[] {
       seen.add(ip);
       const rfcBonus = isPrivateRfc1918Ip(ip) ? 100 : 20;
       const wifiEthBonus = /ethernet|wi-fi|wifi|wlan|lan/i.test(name) ? 15 : 0;
-      candidates.push({ ip, score: rfcBonus + wifiEthBonus + virtualPenalty });
+      const virtualSubnetPenalty = ip.startsWith('192.168.56.') || ip.startsWith('192.168.99.') || ip.startsWith('172.17.') ? -60 : 0;
+      candidates.push({ ip, score: rfcBonus + wifiEthBonus + virtualPenalty + virtualSubnetPenalty });
     }
   }
 
@@ -412,6 +413,12 @@ internal static class CaptureHelper
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
 
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern bool StretchBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, int nSrcWidth, int nSrcHeight, int dwRop);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
     [DllImport("gdi32.dll")]
     private static extern bool GdiFlush();
 
@@ -545,6 +552,17 @@ internal static class CaptureHelper
 
         private bool preferPlainSrcCopy = true;
         private int consecutiveAllBlack = 0;
+        private int benchKeyW = 0;
+        private int benchKeyH = 0;
+        private int benchKeyTW = 0;
+        private int benchKeyTH = 0;
+        private int benchStep = 0;
+        private long benchBitBltTicks = 0;
+        private long benchStretchTicks = 0;
+        private bool useStretchBlt = false;
+        private IntPtr cachedCursorHandle = IntPtr.Zero;
+        private int cachedCursorHotX = 0;
+        private int cachedCursorHotY = 0;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hDib = IntPtr.Zero;
         private IntPtr oldObj = IntPtr.Zero;
@@ -699,6 +717,29 @@ internal static class CaptureHelper
 
         private unsafe bool CaptureScreenRegion(int sx, int sy, int w, int h, int targetW, int targetH)
         {
+            if (targetW <= 0) targetW = w;
+            if (targetH <= 0) targetH = h;
+            bool canTryStretch = (targetW < w || targetH < h) && preferPlainSrcCopy;
+            if (benchKeyW != w || benchKeyH != h || benchKeyTW != targetW || benchKeyTH != targetH)
+            {
+                benchKeyW = w;
+                benchKeyH = h;
+                benchKeyTW = targetW;
+                benchKeyTH = targetH;
+                benchStep = canTryStretch ? 0 : 6;
+                benchBitBltTicks = 0;
+                benchStretchTicks = 0;
+                useStretchBlt = false;
+            }
+            bool doStretch = canTryStretch && (benchStep >= 6 ? useStretchBlt : (benchStep % 2 == 1));
+            int capW = doStretch ? targetW : w;
+            int capH = doStretch ? targetH : h;
+            long tStart = 0;
+            if (canTryStretch && benchStep < 6)
+            {
+                tStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+
             IntPtr releaseTarget = IntPtr.Zero;
             IntPtr srcDc = GetDC(IntPtr.Zero);
             bool usedWindowDc = false;
@@ -718,14 +759,35 @@ internal static class CaptureHelper
             bool bltOk = false;
             try
             {
-                if (!EnsureDib(srcDc, w, h))
+                if (!EnsureDib(srcDc, capW, capH))
                 {
                     CleanupGdi();
                     Unhealthy = true;
                     ResError = "CreateDIBSection failed";
                     return false;
                 }
-                if (preferPlainSrcCopy)
+                if (doStretch)
+                {
+                    SetStretchBltMode(memDc, 3);
+                    bltOk = StretchBlt(memDc, 0, 0, targetW, targetH, srcDc, sx, sy, w, h, 0x00CC0020);
+                    if (!bltOk)
+                    {
+                        doStretch = false;
+                        capW = w;
+                        capH = h;
+                        useStretchBlt = false;
+                        benchStep = 6;
+                        if (!EnsureDib(srcDc, w, h))
+                        {
+                            CleanupGdi();
+                            Unhealthy = true;
+                            ResError = "CreateDIBSection fallback failed";
+                            return false;
+                        }
+                        bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
+                    }
+                }
+                else if (preferPlainSrcCopy)
                 {
                     bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x00CC0020);
                     if (!bltOk)
@@ -821,37 +883,43 @@ internal static class CaptureHelper
                 {
                     fallbackPt = ci.ptScreenPos;
                 }
-                int relX = fallbackPt.X - sx;
-                int relY = fallbackPt.Y - sy;
-                if (relX >= -32 && relY >= -32 && relX < w + 32 && relY < h + 32)
+                int relX = doStretch ? (int)(((long)(fallbackPt.X - sx) * targetW) / w) : (fallbackPt.X - sx);
+                int relY = doStretch ? (int)(((long)(fallbackPt.Y - sy) * targetH) / h) : (fallbackPt.Y - sy);
+                if (relX >= -32 && relY >= -32 && relX < capW + 32 && relY < capH + 32)
                 {
                     bool drewNative = false;
                     if (hasCurInfo)
                     {
-                        IntPtr hCopy = CopyIcon(ci.hCursor);
-                        if (hCopy != IntPtr.Zero)
+                        int hotX = cachedCursorHotX;
+                        int hotY = cachedCursorHotY;
+                        if (ci.hCursor != cachedCursorHandle)
                         {
-                            try
+                            IntPtr hCopy = CopyIcon(ci.hCursor);
+                            if (hCopy != IntPtr.Zero)
                             {
-                                ICONINFO ii;
-                                int hotX = 0;
-                                int hotY = 0;
-                                if (GetIconInfo(hCopy, out ii))
+                                try
                                 {
-                                    hotX = ii.xHotspot;
-                                    hotY = ii.yHotspot;
-                                    if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
-                                    if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                                    ICONINFO ii;
+                                    if (GetIconInfo(hCopy, out ii))
+                                    {
+                                        hotX = ii.xHotspot;
+                                        hotY = ii.yHotspot;
+                                        if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+                                        if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                                    }
+                                    cachedCursorHandle = ci.hCursor;
+                                    cachedCursorHotX = hotX;
+                                    cachedCursorHotY = hotY;
                                 }
-                                drewNative = DrawIconEx(memDc, relX - hotX, relY - hotY, hCopy, 0, 0, 0, IntPtr.Zero, 0x0003);
-                            }
-                            finally
-                            {
-                                DestroyIcon(hCopy);
+                                finally
+                                {
+                                    DestroyIcon(hCopy);
+                                }
                             }
                         }
+                        drewNative = DrawIconEx(memDc, relX - hotX, relY - hotY, ci.hCursor, 0, 0, 0, IntPtr.Zero, 0x0003);
                     }
-                    if (!drewNative && relX >= 0 && relY >= 0 && relX < w && relY < h)
+                    if (!drewNative && relX >= 0 && relY >= 0 && relX < capW && relY < capH)
                     {
                         IntPtr hArrow = LoadCursor(IntPtr.Zero, new IntPtr(32512));
                         if (hArrow != IntPtr.Zero)
@@ -865,8 +933,6 @@ internal static class CaptureHelper
 
             GdiFlush();
 
-            if (targetW <= 0) targetW = w;
-            if (targetH <= 0) targetH = h;
             int outCount = targetW * targetH;
             if (ResPixels == null || ResPixels.Length != outCount)
             {
@@ -878,7 +944,7 @@ internal static class CaptureHelper
             int* pSrcBase = (int*)dibBits.ToPointer();
             fixed (int* pDstBase = ResPixels)
             {
-                if (targetW == w && targetH == h)
+                if (capW == targetW && capH == targetH)
                 {
                     CopyRowWords(pSrcBase, pDstBase, outCount);
                 }
@@ -955,6 +1021,21 @@ internal static class CaptureHelper
                             }
                         }
                     }
+                }
+            }
+            if (canTryStretch && benchStep < 6)
+            {
+                long elapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - tStart;
+                if (doStretch) benchStretchTicks += elapsedTicks;
+                else benchBitBltTicks += elapsedTicks;
+                benchStep++;
+                if (benchStep == 6)
+                {
+                    useStretchBlt = benchStretchTicks < benchBitBltTicks;
+                    double freqMs = (double)System.Diagnostics.Stopwatch.Frequency / 1000.0;
+                    double bMs = benchBitBltTicks / Math.Max(1.0, freqMs * 3.0);
+                    double sMs = benchStretchTicks / Math.Max(1.0, freqMs * 3.0);
+                    Console.Error.WriteLine("bench bitblt=" + bMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms stretch=" + sMs.ToString("0.0", CultureInfo.InvariantCulture) + "ms picked=" + (useStretchBlt ? "stretch" : "bitblt"));
                 }
             }
             return true;
@@ -5967,7 +6048,7 @@ async function startSilentAgent(): Promise<void> {
       const maxInFlight = getMaxInFlight(curCongestion);
       const pacedIntervalMs =
         curCongestion === 0 && wanHighRtt
-          ? Math.max(minIntervalMs, Math.min(45, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
+          ? Math.max(minIntervalMs, Math.min(33, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
           : minIntervalMs;
       const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : pacedIntervalMs;
       nextScheduledAt = Date.now() + delayMs;
@@ -6005,7 +6086,7 @@ async function startSilentAgent(): Promise<void> {
         const curMaxInFlight = getMaxInFlight(congestionLevel);
         const effectiveIntervalMs =
           congestionLevel === 0 && isWanHighRtt
-            ? Math.max(targetIntervalMs, Math.min(45, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
+            ? Math.max(targetIntervalMs, Math.min(33, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
             : targetIntervalMs;
 
         const doIdleRefine =
