@@ -254,7 +254,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       decodingRef.current = true;
       try {
         while (frameQueueRef.current.length > 0 && !unmountedRef.current) {
-          const batch = frameQueueRef.current.splice(0, 6);
+          const batch = frameQueueRef.current.splice(0, 4);
           const decoded = await Promise.all(
             batch.map(async (pkt) => {
               const canvas = screenCanvasRef.current;
@@ -325,7 +325,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             setHasVideoFrame((prev) => (prev ? prev : true));
           }
           if (lastAckTs > 0) {
-            onFrameAck?.(machine.id, lastAckTs, needKey || frameQueueRef.current.length >= 10);
+            onFrameAck?.(machine.id, lastAckTs, frameQueueRef.current.length >= 6);
           }
           if (needKey) {
             const now = Date.now();
@@ -355,7 +355,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           onRequestKeyframe?.(machine.id);
         }
         return;
-      } else if (frameQueueRef.current.length >= 20) {
+      } else if (frameQueueRef.current.length >= 36) {
         frameQueueRef.current = [];
         canvasSyncedRef.current = false;
         onFrameAck?.(machine.id, pkt.timestamp, true);
@@ -510,7 +510,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!inputEnabled) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 36) return;
+    if (now - lastMoveSentRef.current < 24) return;
     lastMoveSentRef.current = now;
     const { x, y } = getNormalizedCoords(e);
     onSendInput({ type: 'mousemove', x, y, monitorIndex: monitorIndexRef.current });

@@ -162,8 +162,13 @@ if (-not $running) {
   Start-Process wscript.exe -ArgumentList ($q + $vbsPath + $q) -WorkingDirectory $dir
 }
 try {
+  Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue |
+    Where-Object { $_.Program -like "*\\node.exe" } |
+    Get-NetFirewallRule -ErrorAction SilentlyContinue |
+    Where-Object { $_.Direction -eq "Inbound" -and $_.Action -eq "Block" } |
+    Remove-NetFirewallRule -ErrorAction SilentlyContinue
   Start-Process netsh.exe -ArgumentList 'advfirewall firewall delete rule name="vDesk LAN Direct"' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-  Start-Process netsh.exe -ArgumentList 'advfirewall firewall add rule name="vDesk LAN Direct" dir=in action=allow protocol=TCP localport=19876' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+  Start-Process netsh.exe -ArgumentList 'advfirewall firewall add rule name="vDesk LAN Direct" dir=in action=allow protocol=TCP localport=19876 profile=any' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
 } catch {}
 try {
   $wsShell = New-Object -ComObject WScript.Shell

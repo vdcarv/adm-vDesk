@@ -184,6 +184,9 @@ export function attachWebSocketHub(httpServer: HttpServer): void {
     if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
       socket.setNoDelay(true);
     }
+    if ('setKeepAlive' in socket && typeof socket.setKeepAlive === 'function') {
+      socket.setKeepAlive(true, 15000);
+    }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       if (url.pathname === '/ws/agent') {
@@ -330,11 +333,11 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           if (!adminConn || adminConn.socket.readyState !== WebSocket.OPEN) continue;
 
           const adminBuffered = adminConn.socket.bufferedAmount;
-          if (adminBuffered > 128 * 1024) {
-            signalAgentCongestion(agentConn, adminBuffered > 320 * 1024 ? 1400 : 800);
+          if (adminBuffered > 96 * 1024) {
+            signalAgentCongestion(agentConn, adminBuffered > 224 * 1024 ? 1200 : 700);
           }
 
-          if ((isDelta && adminBuffered > 320 * 1024) || (!isDelta && adminBuffered > 640 * 1024)) {
+          if ((isDelta && adminBuffered > 384 * 1024) || (!isDelta && adminBuffered > 640 * 1024)) {
             adminConn.needsKeyframe.add(authenticatedMachineId);
             if (adminBuffered < 160 * 1024) {
               requestAgentKeyframe(agentConn);
@@ -1027,8 +1030,8 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
         if (agentConn) {
           const congested =
             Boolean(msg.congested) ||
-            ws.bufferedAmount > 128 * 1024 ||
-            agentConn.socket.bufferedAmount > 128 * 1024;
+            ws.bufferedAmount > 96 * 1024 ||
+            agentConn.socket.bufferedAmount > 96 * 1024;
           safeSend(agentConn.socket, { type: 'server:frame_ack', ts: msg.ts || 0, congested });
         }
         break;
