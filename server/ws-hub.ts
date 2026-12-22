@@ -333,13 +333,13 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
           if (!adminConn || adminConn.socket.readyState !== WebSocket.OPEN) continue;
 
           const adminBuffered = adminConn.socket.bufferedAmount;
-          if (adminBuffered > 96 * 1024) {
-            signalAgentCongestion(agentConn, adminBuffered > 224 * 1024 ? 1200 : 700);
+          if (adminBuffered > 320 * 1024) {
+            signalAgentCongestion(agentConn, adminBuffered > 640 * 1024 ? 1200 : 700);
           }
 
-          if ((isDelta && adminBuffered > 384 * 1024) || (!isDelta && adminBuffered > 640 * 1024)) {
+          if ((isDelta && adminBuffered > 640 * 1024) || (!isDelta && adminBuffered > 896 * 1024)) {
             adminConn.needsKeyframe.add(authenticatedMachineId);
-            if (adminBuffered < 160 * 1024) {
+            if (adminBuffered < 192 * 1024) {
               requestAgentKeyframe(agentConn);
             }
             continue;
@@ -477,6 +477,10 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
         status: existingAdmins.size > 0 ? 'in_session' : 'online',
         locked: Boolean(msg.locked),
       });
+
+      console.log(
+        `[vDesk agent] ${hostname} (${machine.id}) v${String(msg.agentVersion || '?')} connected ip=${String(msg.localIp || ipAddress)} remote=${ipAddress} monitors=${monitors.length}`
+      );
 
       safeSend(ws, {
         type: 'server:auth_ok',
@@ -698,6 +702,16 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
             }
           }
         }
+        break;
+      }
+
+      case 'agent:stream_stats': {
+        const mInfo = getMachineById(authenticatedMachineId);
+        const host = mInfo?.hostname || authenticatedMachineId;
+        const fb = typeof msg.fallbackReason === 'string' && msg.fallbackReason ? ` fb=${msg.fallbackReason}` : '';
+        console.log(
+          `[vDesk stream] ${host} v${String(msg.version || '?')} mode=${String(msg.mode || '?')}${fb} direct=${Boolean(msg.direct)} q=${String(msg.quality || '?')} fps=${Number(msg.fps || 0)} idle=${Number(msg.unchanged || 0)} cap=${Number(msg.avgCapMs || 0)}/${Number(msg.maxCapMs || 0)}ms kb=${Number(msg.avgKb || 0)} rects=${Number(msg.avgRects || 0)} full=${Number(msg.fullPct || 0)}% rtt=${Number(msg.rttMs || 0)}ms cong=${Number(msg.cong || 0)} inf=${Number(msg.inFlight || 0)}`
+        );
         break;
       }
 
@@ -1030,8 +1044,8 @@ function handleAdminConnection(ws: WebSocket, req: IncomingMessage): void {
         if (agentConn) {
           const congested =
             Boolean(msg.congested) ||
-            ws.bufferedAmount > 96 * 1024 ||
-            agentConn.socket.bufferedAmount > 96 * 1024;
+            ws.bufferedAmount > 320 * 1024 ||
+            agentConn.socket.bufferedAmount > 320 * 1024;
           safeSend(agentConn.socket, { type: 'server:frame_ack', ts: msg.ts || 0, congested });
         }
         break;

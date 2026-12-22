@@ -24,7 +24,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.5.1';
+const AGENT_VERSION = '1.7.0';
 const BEACON_PORT = 41234;
 const DIRECT_LAN_PORT = 19876;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
@@ -544,7 +544,7 @@ internal static class CaptureHelper
         private int mapDstH = 0;
 
         private bool preferPlainSrcCopy = true;
-        private bool checkedAllBlackFallback = false;
+        private int consecutiveAllBlack = 0;
         private IntPtr memDc = IntPtr.Zero;
         private IntPtr hDib = IntPtr.Zero;
         private IntPtr oldObj = IntPtr.Zero;
@@ -733,21 +733,32 @@ internal static class CaptureHelper
                         bltOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
                         if (bltOk) preferPlainSrcCopy = false;
                     }
-                    else if (!checkedAllBlackFallback)
+                    else if (consecutiveAllBlack < 3)
                     {
-                        checkedAllBlackFallback = true;
                         GdiFlush();
                         if (IsSampleAllBlack(w, h))
                         {
+                            consecutiveAllBlack++;
                             bool capOk = BitBlt(memDc, 0, 0, w, h, srcDc, sx, sy, 0x40CC0020);
                             if (capOk)
                             {
                                 GdiFlush();
                                 if (!IsSampleAllBlack(w, h))
                                 {
-                                    preferPlainSrcCopy = false;
+                                    if (consecutiveAllBlack >= 3)
+                                    {
+                                        preferPlainSrcCopy = false;
+                                    }
+                                }
+                                else
+                                {
+                                    consecutiveAllBlack = 0;
                                 }
                             }
+                        }
+                        else
+                        {
+                            consecutiveAllBlack = 0;
                         }
                     }
                 }
@@ -1027,17 +1038,20 @@ internal static class CaptureHelper
     }
 
     private static Win32CaptureWorker capWorker = null;
-    private static Bitmap cachedCropBmp = null;
-    private static int cachedCropW = 0;
-    private static int cachedCropH = 0;
+    private static int[] cropPixels = null;
     private static int[] prevPixels = null;
     private static int prevW = 0;
     private static int prevH = 0;
     private static bool prevValid = false;
     private static bool deferredDirtyPending = false;
-    private static int[] rowLeftBuf = null;
-    private static int[] rowRightBuf = null;
-    private static int[] rowDiffBuf = null;
+    private static byte[] tileDirty = null;
+    private static byte[] tileVisited = null;
+    private static int[] tileQueue = null;
+    private static int[] rectXArr = new int[16];
+    private static int[] rectYArr = new int[16];
+    private static int[] rectWArr = new int[16];
+    private static int[] rectHArr = new int[16];
+    private static byte[] multiPktBuf = new byte[524288];
     private static MemoryStream cachedMs = new MemoryStream(524288);
     private static byte[] txPacketBuf = new byte[524288];
     private static readonly byte[] zeroHeader = new byte[] { 0, 0, 0, 0 };
@@ -1226,20 +1240,22 @@ internal static class CaptureHelper
             prevPixels = new int[pixelCount];
             prevValid = false;
         }
-        if (rowLeftBuf == null || rowLeftBuf.Length != fh)
+
+        const int TILE = 64;
+        const int MAX_RECTS = 12;
+        int gridW = (fw + TILE - 1) / TILE;
+        int gridH = (fh + TILE - 1) / TILE;
+        int totalTiles = gridW * gridH;
+        if (tileDirty == null || tileDirty.Length < totalTiles)
         {
-            rowLeftBuf = new int[fh];
-            rowRightBuf = new int[fh];
-            rowDiffBuf = new int[fh];
+            tileDirty = new byte[totalTiles];
+            tileVisited = new byte[totalTiles];
+            tileQueue = new int[totalTiles];
         }
 
-        int rx = 0;
-        int ry = 0;
-        int rw = fw;
-        int rh = fh;
+        int rectCount = 0;
         bool needFull = forceKeyFrame || !prevValid || prevW != fw || prevH != fh || lastMon != monIdx || lastScalePct != scalePct;
-        bool encodedDirtyCrop = false;
-        bool nextDeferred = false;
+        bool fallbackToFull = needFull;
 
         fixed (int* pCurBase = curPixels)
         fixed (int* pPrevBase = prevPixels)
@@ -1253,72 +1269,49 @@ internal static class CaptureHelper
             }
             else
             {
-                int minX = fw;
-                int minY = fh;
-                int maxX = -1;
-                int maxY = -1;
-                int longsPerRow = fw >> 1;
-                bool hasOdd = (fw & 1) != 0;
-
-                for (int y = 0; y < fh; y++)
+                int dirtyCount = 0;
+                for (int ty = 0; ty < gridH; ty++)
                 {
-                    int* rowCur = pCurBase + y * fw;
-                    int* rowPrev = pPrevBase + y * fw;
-                    long* lCur = (long*)rowCur;
-                    long* lPrev = (long*)rowPrev;
+                    int yStart = ty * TILE;
+                    int yEnd = yStart + TILE;
+                    if (yEnd > fh) yEnd = fh;
+                    int rowTileBase = ty * gridW;
 
-                    int firstLongDiff = -1;
-                    for (int k = 0; k < longsPerRow; k++)
+                    for (int tx = 0; tx < gridW; tx++)
                     {
-                        if (lCur[k] != lPrev[k]) { firstLongDiff = k; break; }
-                    }
+                        int xStart = tx * TILE;
+                        int xEnd = xStart + TILE;
+                        if (xEnd > fw) xEnd = fw;
+                        int tileW = xEnd - xStart;
+                        int longs = tileW >> 1;
+                        bool hasOdd = (tileW & 1) != 0;
+                        bool changed = false;
 
-                    int leftDiff = -1;
-                    if (firstLongDiff >= 0)
-                    {
-                        int baseX = firstLongDiff << 1;
-                        leftDiff = (rowCur[baseX] != rowPrev[baseX]) ? baseX : (baseX + 1);
-                    }
-                    else if (hasOdd && rowCur[fw - 1] != rowPrev[fw - 1])
-                    {
-                        leftDiff = fw - 1;
-                    }
-
-                    rowLeftBuf[y] = leftDiff;
-                    if (leftDiff >= 0)
-                    {
-                        int rightDiff = leftDiff;
-                        if (hasOdd && rowCur[fw - 1] != rowPrev[fw - 1])
+                        for (int y = yStart; y < yEnd; y++)
                         {
-                            rightDiff = fw - 1;
-                        }
-                        else
-                        {
-                            for (int k = longsPerRow - 1; k >= firstLongDiff; k--)
+                            int* rCur = pCurBase + y * fw + xStart;
+                            int* rPrev = pPrevBase + y * fw + xStart;
+                            long* lCur = (long*)rCur;
+                            long* lPrev = (long*)rPrev;
+                            for (int k = 0; k < longs; k++)
                             {
-                                if (lCur[k] != lPrev[k])
-                                {
-                                    int bx = k << 1;
-                                    rightDiff = (rowCur[bx + 1] != rowPrev[bx + 1]) ? (bx + 1) : bx;
-                                    break;
-                                }
+                                if (lCur[k] != lPrev[k]) { changed = true; break; }
                             }
+                            if (!changed && hasOdd && rCur[tileW - 1] != rPrev[tileW - 1])
+                            {
+                                changed = true;
+                            }
+                            if (changed) break;
                         }
-                        rowRightBuf[y] = rightDiff;
-                        rowDiffBuf[y] = rightDiff - leftDiff + 1;
-                        if (leftDiff < minX) minX = leftDiff;
-                        if (rightDiff > maxX) maxX = rightDiff;
-                        if (y < minY) minY = y;
-                        maxY = y;
-                    }
-                    else
-                    {
-                        rowRightBuf[y] = -1;
-                        rowDiffBuf[y] = 0;
+
+                        byte flag = changed ? (byte)1 : (byte)0;
+                        tileDirty[rowTileBase + tx] = flag;
+                        tileVisited[rowTileBase + tx] = 0;
+                        if (changed) dirtyCount++;
                     }
                 }
 
-                if (maxX < minX)
+                if (dirtyCount == 0)
                 {
                     lastMon = monIdx;
                     lastQuality = quality;
@@ -1329,153 +1322,210 @@ internal static class CaptureHelper
                     return;
                 }
 
-                if (!allowDirty)
+                if (!allowDirty || dirtyCount * 100 >= totalTiles * 58)
                 {
-                    for (int y = minY; y <= maxY; y++)
+                    fallbackToFull = true;
+                    for (int t = 0; t < totalTiles; t++)
                     {
-                        CopyRowWords(pCurBase + y * fw, pPrevBase + y * fw, fw);
+                        if (tileDirty[t] == 0) continue;
+                        int tx = t % gridW;
+                        int ty = t / gridW;
+                        int xStart = tx * TILE;
+                        int xEnd = Math.Min(fw, xStart + TILE);
+                        int yStart = ty * TILE;
+                        int yEnd = Math.Min(fh, yStart + TILE);
+                        int tw = xEnd - xStart;
+                        for (int y = yStart; y < yEnd; y++)
+                        {
+                            CopyRowWords(pCurBase + y * fw + xStart, pPrevBase + y * fw + xStart, tw);
+                        }
                     }
                 }
                 else
                 {
-                    int x1 = Math.Max(0, ((minX - 12) / 16) * 16);
-                    int y1 = Math.Max(0, ((minY - 12) / 16) * 16);
-                    int x2 = Math.Min(fw, (((maxX + 13) + 15) / 16) * 16);
-                    int y2 = Math.Min(fh, (((maxY + 13) + 15) / 16) * 16);
-                    rx = x1;
-                    ry = y1;
-                    rw = Math.Max(1, x2 - x1);
-                    rh = Math.Max(1, y2 - y1);
-
-                    // Split separated vertical dirty clusters only when not already deferring
-                    // and when union coverage would be very large relative to the top cluster.
-                    if (!deferredDirtyPending && (long)rw * (long)rh * 100L >= (long)fw * (long)fh * 68L)
+                    long totalArea = 0;
+                    for (int t = 0; t < totalTiles; t++)
                     {
-                        int bestWeight = -1;
-                        int bestY1 = -1;
-                        int bestY2 = -1;
-                        int bestMinX = fw;
-                        int bestMaxX = -1;
-                        int clusterCount = 0;
+                        if (tileDirty[t] == 0 || tileVisited[t] != 0) continue;
+                        int qHead = 0;
+                        int qTail = 0;
+                        tileQueue[qTail++] = t;
+                        tileVisited[t] = 1;
+                        int minTx = t % gridW;
+                        int maxTx = minTx;
+                        int minTy = t / gridW;
+                        int maxTy = minTy;
 
-                        int curY1 = -1;
-                        int curY2 = -1;
-                        int curMinX = fw;
-                        int curMaxX = -1;
-                        int curWeight = 0;
-                        int cleanGap = 0;
-
-                        for (int y = minY; y <= maxY; y++)
+                        while (qHead < qTail)
                         {
-                            if (rowLeftBuf[y] >= 0)
+                            int cur = tileQueue[qHead++];
+                            int cx = cur % gridW;
+                            int cy = cur / gridW;
+                            if (cx < minTx) minTx = cx;
+                            if (cx > maxTx) maxTx = cx;
+                            if (cy < minTy) minTy = cy;
+                            if (cy > maxTy) maxTy = cy;
+
+                            for (int dy = -1; dy <= 1; dy++)
                             {
-                                if (curY1 < 0)
+                                int ny = cy + dy;
+                                if (ny < 0 || ny >= gridH) continue;
+                                int nRow = ny * gridW;
+                                for (int dx = -1; dx <= 1; dx++)
                                 {
-                                    curY1 = y;
-                                    curMinX = rowLeftBuf[y];
-                                    curMaxX = rowRightBuf[y];
-                                    curWeight = rowDiffBuf[y];
-                                }
-                                else
-                                {
-                                    if (rowLeftBuf[y] < curMinX) curMinX = rowLeftBuf[y];
-                                    if (rowRightBuf[y] > curMaxX) curMaxX = rowRightBuf[y];
-                                    curWeight += rowDiffBuf[y];
-                                }
-                                curY2 = y;
-                                cleanGap = 0;
-                            }
-                            else if (curY1 >= 0)
-                            {
-                                cleanGap++;
-                                if (cleanGap >= 20)
-                                {
-                                    clusterCount++;
-                                    if (curWeight > bestWeight)
+                                    if (dx == 0 && dy == 0) continue;
+                                    int nx = cx + dx;
+                                    if (nx < 0 || nx >= gridW) continue;
+                                    int ni = nRow + nx;
+                                    if (tileDirty[ni] != 0 && tileVisited[ni] == 0)
                                     {
-                                        bestWeight = curWeight;
-                                        bestY1 = curY1;
-                                        bestY2 = curY2;
-                                        bestMinX = curMinX;
-                                        bestMaxX = curMaxX;
+                                        tileVisited[ni] = 1;
+                                        tileQueue[qTail++] = ni;
                                     }
-                                    curY1 = -1;
                                 }
                             }
                         }
-                        if (curY1 >= 0)
+
+                        if (rectCount >= MAX_RECTS)
                         {
-                            clusterCount++;
-                            if (curWeight > bestWeight)
-                            {
-                                bestWeight = curWeight;
-                                bestY1 = curY1;
-                                bestY2 = curY2;
-                                bestMinX = curMinX;
-                                bestMaxX = curMaxX;
-                            }
+                            fallbackToFull = true;
+                            break;
                         }
 
-                        if (clusterCount > 1 && bestY1 >= 0 && bestMaxX >= bestMinX)
-                        {
-                            int cx1 = Math.Max(0, ((bestMinX - 12) / 16) * 16);
-                            int cy1 = Math.Max(0, ((bestY1 - 12) / 16) * 16);
-                            int cx2 = Math.Min(fw, (((bestMaxX + 13) + 15) / 16) * 16);
-                            int cy2 = Math.Min(fh, (((bestY2 + 13) + 15) / 16) * 16);
-                            int crw = Math.Max(1, cx2 - cx1);
-                            int crh = Math.Max(1, cy2 - cy1);
-                            if ((long)crw * (long)crh * 100L < (long)rw * (long)rh * 50L)
-                            {
-                                rx = cx1;
-                                ry = cy1;
-                                rw = crw;
-                                rh = crh;
-                                nextDeferred = true;
-                            }
-                        }
+                        int rx = Math.Max(0, minTx * TILE - 8);
+                        int ry = Math.Max(0, minTy * TILE - 8);
+                        rx = (rx / 8) * 8;
+                        ry = (ry / 8) * 8;
+                        int x2 = Math.Min(fw, (((maxTx + 1) * TILE + 8 + 7) / 8) * 8);
+                        int y2 = Math.Min(fh, (((maxTy + 1) * TILE + 8 + 7) / 8) * 8);
+                        int rw = Math.Max(1, x2 - rx);
+                        int rh = Math.Max(1, y2 - ry);
+
+                        rectXArr[rectCount] = rx;
+                        rectYArr[rectCount] = ry;
+                        rectWArr[rectCount] = rw;
+                        rectHArr[rectCount] = rh;
+                        rectCount++;
+                        totalArea += (long)rw * (long)rh;
                     }
 
-                    if ((long)rw * (long)rh * 100L >= (long)fw * (long)fh * 72L)
+                    if (!fallbackToFull && totalArea * 100L >= (long)fw * (long)fh * 58L)
                     {
-                        rx = 0; ry = 0; rw = fw; rh = fh;
-                        nextDeferred = false;
-                        for (int y = minY; y <= maxY; y++)
+                        fallbackToFull = true;
+                    }
+
+                    if (fallbackToFull)
+                    {
+                        for (int t = 0; t < totalTiles; t++)
                         {
-                            CopyRowWords(pCurBase + y * fw, pPrevBase + y * fw, fw);
+                            if (tileDirty[t] == 0) continue;
+                            int tx = t % gridW;
+                            int ty = t / gridW;
+                            int xStart = tx * TILE;
+                            int xEnd = Math.Min(fw, xStart + TILE);
+                            int yStart = ty * TILE;
+                            int yEnd = Math.Min(fh, yStart + TILE);
+                            int tw = xEnd - xStart;
+                            for (int y = yStart; y < yEnd; y++)
+                            {
+                                CopyRowWords(pCurBase + y * fw + xStart, pPrevBase + y * fw + xStart, tw);
+                            }
                         }
                     }
                     else
                     {
-                        if (cachedCropBmp == null || cachedCropW != rw || cachedCropH != rh)
+                        int multiOff = 16;
+                        for (int i = 0; i < rectCount; i++)
                         {
-                            if (cachedCropBmp != null) cachedCropBmp.Dispose();
-                            cachedCropBmp = new Bitmap(rw, rh, PixelFormat.Format32bppRgb);
-                            cachedCropBmp.SetResolution(96f, 96f);
-                            cachedCropW = rw;
-                            cachedCropH = rh;
-                        }
-                        BitmapData cbd = cachedCropBmp.LockBits(new Rectangle(0, 0, rw, rh), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
-                        try
-                        {
-                            byte* dstScan0 = (byte*)cbd.Scan0.ToPointer();
-                            int dstStride = cbd.Stride;
-                            for (int yy = 0; yy < rh; yy++)
+                            int rx = rectXArr[i];
+                            int ry = rectYArr[i];
+                            int rw = rectWArr[i];
+                            int rh = rectHArr[i];
+
+                            int cropCount = rw * rh;
+                            if (cropPixels == null || cropPixels.Length < cropCount)
                             {
-                                int* srcPtr = pCurBase + (ry + yy) * fw + rx;
-                                int* prevPtr = pPrevBase + (ry + yy) * fw + rx;
-                                int* cropPtr = (int*)(dstScan0 + (long)yy * dstStride);
-                                CopyRowWords(srcPtr, prevPtr, rw);
-                                CopyRowWords(srcPtr, cropPtr, rw);
+                                cropPixels = new int[Math.Max(cropCount, 65536)];
                             }
+                            GCHandle cropPin = default(GCHandle);
+                            try
+                            {
+                                cropPin = GCHandle.Alloc(cropPixels, GCHandleType.Pinned);
+                                int* cropBase = (int*)cropPin.AddrOfPinnedObject().ToPointer();
+                                for (int yy = 0; yy < rh; yy++)
+                                {
+                                    int* srcPtr = pCurBase + (ry + yy) * fw + rx;
+                                    int* prevPtr = pPrevBase + (ry + yy) * fw + rx;
+                                    int* cropPtr = cropBase + yy * rw;
+                                    CopyRowWords(srcPtr, prevPtr, rw);
+                                    CopyRowWords(srcPtr, cropPtr, rw);
+                                }
+                                int patchAreaPct = (int)(((long)rw * (long)rh * 100L) / Math.Max(1L, (long)fw * (long)fh));
+                                int patchQ = patchAreaPct <= 10 ? Math.Min(82, quality + 18) : (patchAreaPct >= 35 ? Math.Max(32, quality - 14) : quality);
+                                using (Bitmap cropBmp = new Bitmap(rw, rh, rw * 4, PixelFormat.Format32bppRgb, cropPin.AddrOfPinnedObject()))
+                                {
+                                    EncodeJpegToStream(cropBmp, patchQ, jpegCodec);
+                                }
+                            }
+                            finally
+                            {
+                                if (cropPin.IsAllocated) cropPin.Free();
+                            }
+
+                            byte[] jbuf = cachedMs.GetBuffer();
+                            int jlen = (int)cachedMs.Length;
+
+                            if (rectCount == 1)
+                            {
+                                int totalPkt = 28 + jlen;
+                                if (txPacketBuf.Length < totalPkt)
+                                {
+                                    txPacketBuf = new byte[Math.Max(totalPkt, txPacketBuf.Length * 2)];
+                                }
+                                WriteBufInt32LE(txPacketBuf, 0, jlen);
+                                WriteBufInt32LE(txPacketBuf, 4, fw);
+                                WriteBufInt32LE(txPacketBuf, 8, fh);
+                                WriteBufInt32LE(txPacketBuf, 12, rx);
+                                WriteBufInt32LE(txPacketBuf, 16, ry);
+                                WriteBufInt32LE(txPacketBuf, 20, rw);
+                                WriteBufInt32LE(txPacketBuf, 24, rh);
+                                Buffer.BlockCopy(jbuf, 0, txPacketBuf, 28, jlen);
+                                lastMon = monIdx;
+                                lastQuality = quality;
+                                lastScalePct = scalePct;
+                                deferredDirtyPending = false;
+                                stdout.Write(txPacketBuf, 0, totalPkt);
+                                stdout.Flush();
+                                return;
+                            }
+
+                            int needed = multiOff + 20 + jlen;
+                            if (multiPktBuf.Length < needed)
+                            {
+                                byte[] grown = new byte[Math.Max(needed, multiPktBuf.Length * 2)];
+                                Buffer.BlockCopy(multiPktBuf, 0, grown, 0, multiOff);
+                                multiPktBuf = grown;
+                            }
+                            WriteBufInt32LE(multiPktBuf, multiOff, jlen);
+                            WriteBufInt32LE(multiPktBuf, multiOff + 4, rx);
+                            WriteBufInt32LE(multiPktBuf, multiOff + 8, ry);
+                            WriteBufInt32LE(multiPktBuf, multiOff + 12, rw);
+                            WriteBufInt32LE(multiPktBuf, multiOff + 16, rh);
+                            Buffer.BlockCopy(jbuf, 0, multiPktBuf, multiOff + 20, jlen);
+                            multiOff += 20 + jlen;
                         }
-                        finally
-                        {
-                            cachedCropBmp.UnlockBits(cbd);
-                        }
-                        int patchAreaPct = (int)(((long)rw * (long)rh * 100L) / Math.Max(1L, (long)fw * (long)fh));
-                        int patchQ = patchAreaPct <= 10 ? Math.Min(72, quality + 12) : (patchAreaPct >= 30 ? Math.Max(20, quality - 10) : quality);
-                        EncodeJpegToStream(cachedCropBmp, patchQ, jpegCodec);
-                        encodedDirtyCrop = true;
+
+                        WriteBufInt32LE(multiPktBuf, 0, -2);
+                        WriteBufInt32LE(multiPktBuf, 4, rectCount);
+                        WriteBufInt32LE(multiPktBuf, 8, fw);
+                        WriteBufInt32LE(multiPktBuf, 12, fh);
+                        lastMon = monIdx;
+                        lastQuality = quality;
+                        lastScalePct = scalePct;
+                        deferredDirtyPending = false;
+                        stdout.Write(multiPktBuf, 0, multiOff);
+                        stdout.Flush();
+                        return;
                     }
                 }
             }
@@ -1484,43 +1534,40 @@ internal static class CaptureHelper
         lastMon = monIdx;
         lastQuality = quality;
         lastScalePct = scalePct;
-        deferredDirtyPending = nextDeferred;
+        deferredDirtyPending = false;
 
-        if (!encodedDirtyCrop)
+        GCHandle pinHandle = default(GCHandle);
+        try
         {
-            GCHandle pinHandle = default(GCHandle);
-            try
+            pinHandle = GCHandle.Alloc(curPixels, GCHandleType.Pinned);
+            IntPtr curScan0 = pinHandle.AddrOfPinnedObject();
+            using (Bitmap fullBmp = new Bitmap(fw, fh, fw * 4, PixelFormat.Format32bppRgb, curScan0))
             {
-                pinHandle = GCHandle.Alloc(curPixels, GCHandleType.Pinned);
-                IntPtr curScan0 = pinHandle.AddrOfPinnedObject();
-                using (Bitmap fullBmp = new Bitmap(fw, fh, fw * 4, PixelFormat.Format32bppRgb, curScan0))
-                {
-                    int fullQ = forceKeyFrame ? quality : (needFull ? Math.Max(22, quality - 6) : Math.Max(20, quality - 10));
-                    EncodeJpegToStream(fullBmp, fullQ, jpegCodec);
-                }
+                int fullQ = forceKeyFrame ? quality : Math.Max(34, quality - 12);
+                EncodeJpegToStream(fullBmp, fullQ, jpegCodec);
             }
-            finally
-            {
-                if (pinHandle.IsAllocated) pinHandle.Free();
-            }
+        }
+        finally
+        {
+            if (pinHandle.IsAllocated) pinHandle.Free();
         }
 
         byte[] buf = cachedMs.GetBuffer();
         int len = (int)cachedMs.Length;
-        int totalPkt = 28 + len;
-        if (txPacketBuf.Length < totalPkt)
+        int singlePkt = 28 + len;
+        if (txPacketBuf.Length < singlePkt)
         {
-            txPacketBuf = new byte[Math.Max(totalPkt, txPacketBuf.Length * 2)];
+            txPacketBuf = new byte[Math.Max(singlePkt, txPacketBuf.Length * 2)];
         }
         WriteBufInt32LE(txPacketBuf, 0, len);
         WriteBufInt32LE(txPacketBuf, 4, fw);
         WriteBufInt32LE(txPacketBuf, 8, fh);
-        WriteBufInt32LE(txPacketBuf, 12, rx);
-        WriteBufInt32LE(txPacketBuf, 16, ry);
-        WriteBufInt32LE(txPacketBuf, 20, rw);
-        WriteBufInt32LE(txPacketBuf, 24, rh);
+        WriteBufInt32LE(txPacketBuf, 12, 0);
+        WriteBufInt32LE(txPacketBuf, 16, 0);
+        WriteBufInt32LE(txPacketBuf, 20, fw);
+        WriteBufInt32LE(txPacketBuf, 24, fh);
         Buffer.BlockCopy(buf, 0, txPacketBuf, 28, len);
-        stdout.Write(txPacketBuf, 0, totalPkt);
+        stdout.Write(txPacketBuf, 0, singlePkt);
         stdout.Flush();
     }
 
@@ -3960,6 +4007,14 @@ internal class TrayIdForm : Form
 }
 `;
 
+export interface CaptureDirtyRect {
+  rectX: number;
+  rectY: number;
+  rectW: number;
+  rectH: number;
+  jpegBuffer: Buffer;
+}
+
 export interface CaptureFrameResult {
   unchanged?: boolean;
   width: number;
@@ -3969,6 +4024,7 @@ export interface CaptureFrameResult {
   rectW?: number;
   rectH?: number;
   jpegBuffer?: Buffer;
+  rects?: CaptureDirtyRect[];
 }
 
 function findCscExe(): string | null {
@@ -4051,12 +4107,22 @@ class WindowsCaptureDaemon {
   private consecutiveNativeFailures = 0;
   private consecutiveRuntimeNulls = 0;
   private forcePsFallbackUntil = 0;
+  private lastFallbackReason = '';
+
+  getMode(): 'native' | 'ps1' {
+    return this.isNativeBinary ? 'native' : 'ps1';
+  }
+
+  getLastFallbackReason(): string {
+    return this.lastFallbackReason;
+  }
 
   private ensureNativeCaptureExe(): string | null {
     if (this.compiledChecked) return this.nativeExePath;
     this.compiledChecked = true;
     this.nativeExePath = getCaptureExePath();
     if (!this.nativeExePath) {
+      this.lastFallbackReason = 'csc_compile_or_lookup_failed';
       logAgent('WARN', 'vdesk-capture.exe compilation/lookup returned null, will use PowerShell fallback');
     }
     return this.nativeExePath;
@@ -4100,6 +4166,59 @@ class WindowsCaptureDaemon {
         const cb = this.activeWaiter;
         this.activeWaiter = null;
         cb?.({ unchanged: true, width: 0, height: 0 });
+        continue;
+      }
+      if (len === -2) {
+        if (this.rxBuf.length < 16) return;
+        const count = this.rxBuf.readInt32LE(4);
+        const width = this.rxBuf.readInt32LE(8);
+        const height = this.rxBuf.readInt32LE(12);
+        if (count <= 0 || count > 32) {
+          this.rxBuf = this.rxBuf.subarray(4);
+          const cb = this.activeWaiter;
+          this.activeWaiter = null;
+          cb?.(null);
+          continue;
+        }
+        let off = 16;
+        const rects: CaptureDirtyRect[] = [];
+        let incomplete = false;
+        let corrupt = false;
+        for (let i = 0; i < count; i++) {
+          if (this.rxBuf.length < off + 20) {
+            incomplete = true;
+            break;
+          }
+          const jlen = this.rxBuf.readInt32LE(off);
+          if (jlen <= 0 || jlen > 16 * 1024 * 1024) {
+            corrupt = true;
+            break;
+          }
+          if (this.rxBuf.length < off + 20 + jlen) {
+            incomplete = true;
+            break;
+          }
+          rects.push({
+            rectX: this.rxBuf.readInt32LE(off + 4),
+            rectY: this.rxBuf.readInt32LE(off + 8),
+            rectW: this.rxBuf.readInt32LE(off + 12),
+            rectH: this.rxBuf.readInt32LE(off + 16),
+            jpegBuffer: Buffer.from(this.rxBuf.subarray(off + 20, off + 20 + jlen)),
+          });
+          off += 20 + jlen;
+        }
+        if (incomplete) return;
+        if (corrupt || rects.length === 0) {
+          this.rxBuf = this.rxBuf.subarray(4);
+          const cb = this.activeWaiter;
+          this.activeWaiter = null;
+          cb?.(null);
+          continue;
+        }
+        this.rxBuf = this.rxBuf.subarray(off);
+        const cb = this.activeWaiter;
+        this.activeWaiter = null;
+        cb?.({ width, height, rects });
         continue;
       }
       if (len < 0 || len > 16 * 1024 * 1024) {
@@ -4241,6 +4360,7 @@ class WindowsCaptureDaemon {
           if (this.consecutiveNativeFailures >= 2) {
             this.forcePsFallbackUntil = Date.now() + 60000;
             this.consecutiveNativeFailures = 0;
+            this.lastFallbackReason = `native_exit_code_${code}`;
             logAgent('WARN', 'Switching temporarily to PowerShell capture fallback for 60s');
           }
         }
@@ -4267,6 +4387,7 @@ class WindowsCaptureDaemon {
             if (this.consecutiveNativeFailures >= 2) {
               this.forcePsFallbackUntil = Date.now() + 60000;
               this.consecutiveNativeFailures = 0;
+              this.lastFallbackReason = 'native_rdy_timeout';
               logAgent('WARN', 'Native capture timed out waiting for RDY, enabling PowerShell fallback');
             }
             this.dispose();
@@ -4350,13 +4471,14 @@ class WindowsCaptureDaemon {
     const usedNative = this.isNativeBinary;
     const p = this.runSingleCapture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty)
       .then((res) => {
-        if (res && (res.unchanged || (res.jpegBuffer && res.jpegBuffer.length > 0))) {
+        if (res && (res.unchanged || (res.jpegBuffer && res.jpegBuffer.length > 0) || (res.rects && res.rects.length > 0))) {
           this.consecutiveRuntimeNulls = 0;
         } else if (res === null && (usedNative || this.isNativeBinary)) {
           this.consecutiveRuntimeNulls++;
           if (this.consecutiveRuntimeNulls >= 12) {
             this.forcePsFallbackUntil = Date.now() + 15000;
             this.consecutiveRuntimeNulls = 0;
+            this.lastFallbackReason = 'native_runtime_nulls';
             logAgent('WARN', 'Native capture failed 12 times at runtime, switching to PowerShell fallback for 15s');
             this.dispose();
           }
@@ -4574,34 +4696,34 @@ function getQualityParams(
   wanHighRtt = false,
   idleSharp = false
 ): { scale: number; jpegQ: number; minIntervalMs: number } {
-  let maxW = wanHighRtt ? 854 : 1280;
-  let jpegQ = wanHighRtt ? 34 : 70;
-  let minIntervalMs = wanHighRtt ? 40 : 33;
+  let maxW = 1280;
+  let jpegQ = wanHighRtt ? 58 : 72;
+  let minIntervalMs = 33;
 
   if (quality === 'low') {
-    maxW = wanHighRtt ? 720 : 1024;
-    jpegQ = wanHighRtt ? 26 : 55;
-    minIntervalMs = wanHighRtt ? 48 : 44;
+    maxW = wanHighRtt ? 960 : 1024;
+    jpegQ = wanHighRtt ? 44 : 58;
+    minIntervalMs = wanHighRtt ? 42 : 40;
   } else if (quality === 'high') {
-    maxW = wanHighRtt ? 1280 : 1920;
-    jpegQ = wanHighRtt ? 54 : 82;
-    minIntervalMs = 35;
+    maxW = wanHighRtt ? 1600 : 1920;
+    jpegQ = wanHighRtt ? 74 : 84;
+    minIntervalMs = 33;
   }
 
   // Keep resolution (maxW/scale) constant across congestion levels so dirty-rect streaming
   // never resets into giant full-screen keyframes right when the link is recovering.
   if (congestionLevel === 1) {
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 42 : quality === 'low' ? 20 : 26);
-    minIntervalMs = Math.max(minIntervalMs, 52);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 56 : quality === 'low' ? 34 : 44);
+    minIntervalMs = Math.max(minIntervalMs, quality === 'low' ? 52 : 48);
   } else if (congestionLevel >= 2) {
-    jpegQ = Math.min(jpegQ, quality === 'high' ? 30 : quality === 'low' ? 18 : 20);
-    minIntervalMs = Math.max(minIntervalMs, 80);
+    jpegQ = Math.min(jpegQ, quality === 'high' ? 44 : quality === 'low' ? 28 : 36);
+    minIntervalMs = Math.max(minIntervalMs, quality === 'low' ? 75 : 70);
   } else if (idleSharp) {
-    jpegQ = Math.min(72, jpegQ + 22);
+    jpegQ = quality === 'high' ? 86 : quality === 'low' ? 70 : 80;
   }
 
   const safeMonW = Math.max(640, monitorWidth || 1920);
-  const scale = Math.min(1.0, Math.max(0.35, Number((maxW / safeMonW).toFixed(3))));
+  const scale = Math.min(1.0, Math.max(0.45, Number((maxW / safeMonW).toFixed(3))));
   return { scale, jpegQ, minIntervalMs };
 }
 
@@ -5620,6 +5742,14 @@ async function startSilentAgent(): Promise<void> {
     let loggedFirstFrameThisAttach = false;
     let loggedFirstInputThisAttach = false;
     let consecutiveNullCaptures = 0;
+    let statsWindowStartedAt = Date.now();
+    let statsFramesSent = 0;
+    let statsUnchanged = 0;
+    let statsFullFrames = 0;
+    let statsTotalBytes = 0;
+    let statsTotalCapMs = 0;
+    let statsTotalRects = 0;
+    let statsMaxCapMs = 0;
     let streamBusy = false;
     let pendingImmediateAfterBusy = false;
     let lastActivityAt = Date.now();
@@ -5770,25 +5900,25 @@ async function startSilentAgent(): Promise<void> {
       const baseFloor = Math.max(isDirectActive() ? 5 : 40, baselineRttMs ?? smoothedRttMs);
       const rttBloatMs = Math.max(0, smoothedRttMs - baseFloor);
       let instant = 0;
-      if (sock.bufferedAmount > 128 * 1024 || rttBloatMs > 160 || smoothedRttMs > 650) {
+      if (sock.bufferedAmount > 384 * 1024 || rttBloatMs > 320 || smoothedRttMs > 1200) {
         instant = 2;
       } else if (
-        sock.bufferedAmount > 48 * 1024 ||
+        sock.bufferedAmount > 192 * 1024 ||
         now < serverCongestedUntil ||
-        rttBloatMs > 70 ||
-        smoothedRttMs > 380
+        rttBloatMs > 160 ||
+        smoothedRttMs > 700
       ) {
         instant = 1;
       }
       if (instant >= effectiveCongestion) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + (instant >= 2 ? 1100 : 800);
+          congestionHoldUntil = now + (instant >= 2 ? 1000 : 700);
         }
       } else if (now >= congestionHoldUntil) {
         effectiveCongestion = instant;
         if (instant > 0) {
-          congestionHoldUntil = now + 700;
+          congestionHoldUntil = now + 600;
         }
       }
       return effectiveCongestion;
@@ -5796,12 +5926,12 @@ async function startSilentAgent(): Promise<void> {
 
     const getMaxInFlight = (curCongestion: number): number => {
       const sock = getStreamSocket();
-      if (curCongestion >= 2) return 1;
-      if (curCongestion === 1 || sock.bufferedAmount > 48 * 1024) {
-        return sock.bufferedAmount > 80 * 1024 ? 1 : 2;
+      if (curCongestion >= 2) return sock.bufferedAmount > 256 * 1024 ? 1 : 2;
+      if (curCongestion === 1 || sock.bufferedAmount > 128 * 1024) {
+        return Math.min(5, Math.max(2, Math.ceil(smoothedRttMs / 90)));
       }
-      if (isDirectActive() && smoothedRttMs < 45) return 2;
-      return Math.min(3, Math.max(2, Math.round(smoothedRttMs / 95)));
+      if (isDirectActive() && smoothedRttMs < 45) return 3;
+      return Math.min(10, Math.max(3, Math.ceil(smoothedRttMs / 42)));
     };
 
     const canSendMoreInFlight = (curCongestion: number, inputPriority = false): boolean => {
@@ -5810,14 +5940,14 @@ async function startSilentAgent(): Promise<void> {
       const isDirectLowRtt = isDirectActive() && smoothedRttMs < 45;
       const maxBytes =
         curCongestion >= 2
-          ? inputPriority ? 40 * 1024 : 24 * 1024
+          ? inputPriority ? 128 * 1024 : 80 * 1024
           : curCongestion === 1
-            ? inputPriority ? 64 * 1024 : 44 * 1024
+            ? inputPriority ? 224 * 1024 : 160 * 1024
             : isDirectLowRtt
-              ? inputPriority ? 160 * 1024 : 128 * 1024
+              ? inputPriority ? 320 * 1024 : 256 * 1024
               : getWanHighRtt()
-                ? inputPriority ? 96 * 1024 : 72 * 1024
-                : inputPriority ? 144 * 1024 : 112 * 1024;
+                ? inputPriority ? 512 * 1024 : 448 * 1024
+                : inputPriority ? 384 * 1024 : 320 * 1024;
       return inFlightFrames === 0 || inFlightBytes < maxBytes;
     };
 
@@ -5837,7 +5967,7 @@ async function startSilentAgent(): Promise<void> {
       const maxInFlight = getMaxInFlight(curCongestion);
       const pacedIntervalMs =
         curCongestion === 0 && wanHighRtt
-          ? Math.max(minIntervalMs, Math.min(48, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
+          ? Math.max(minIntervalMs, Math.min(45, Math.round(smoothedRttMs / Math.max(1, maxInFlight))))
           : minIntervalMs;
       const delayMs = typeof delayOverrideMs === 'number' ? delayOverrideMs : pacedIntervalMs;
       nextScheduledAt = Date.now() + delayMs;
@@ -5848,14 +5978,14 @@ async function startSilentAgent(): Promise<void> {
         const targetSock = getStreamSocket();
         if (!activeStream || targetSock.readyState !== WebSocket.OPEN || streamBusy) return;
 
-        // Bandwidth-delay-product pacing: bound queued bytes tightly to eliminate TCP bufferbloat
+        // Bandwidth-delay-product pacing: pipeline tiles across high-RTT relays without overflowing TCP buffers
         const now = Date.now();
         const curCong = getCongestionLevel();
-        if (targetSock.bufferedAmount > 192 * 1024) {
+        if (targetSock.bufferedAmount > 448 * 1024) {
           scheduleNextFrame(35);
           return;
         }
-        const staleTimeoutMs = Math.max(1500, smoothedRttMs * 3.5);
+        const staleTimeoutMs = Math.max(1200, smoothedRttMs * 2.8);
         if (!canSendMoreInFlight(curCong)) {
           if (now - lastFrameSentAt < staleTimeoutMs) {
             scheduleNextFrame(10);
@@ -5864,7 +5994,6 @@ async function startSilentAgent(): Promise<void> {
           const popped = frameSentEntries.shift();
           if (popped) inFlightBytes = Math.max(0, inFlightBytes - popped.bytes);
           inFlightFrames = frameSentEntries.length;
-          serverCongestedUntil = Math.max(serverCongestedUntil, now + 800);
         }
 
         const captureStart = Date.now();
@@ -5876,16 +6005,16 @@ async function startSilentAgent(): Promise<void> {
         const curMaxInFlight = getMaxInFlight(congestionLevel);
         const effectiveIntervalMs =
           congestionLevel === 0 && isWanHighRtt
-            ? Math.max(targetIntervalMs, Math.min(48, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
+            ? Math.max(targetIntervalMs, Math.min(45, Math.round(smoothedRttMs / Math.max(1, curMaxInFlight))))
             : targetIntervalMs;
 
         const doIdleRefine =
           needsIdleRefinement &&
           idleUnchangedSinceAt > 0 &&
-          captureStart - idleUnchangedSinceAt >= 420 &&
-          inFlightFrames === 0 &&
+          captureStart - idleUnchangedSinceAt >= 320 &&
+          inFlightFrames <= 1 &&
           congestionLevel === 0 &&
-          targetSock.bufferedAmount === 0;
+          targetSock.bufferedAmount < 64 * 1024;
 
         streamBusy = true;
         let rescheduleImmediately = false;
@@ -5902,14 +6031,118 @@ async function startSilentAgent(): Promise<void> {
             return;
           }
 
+          const capElapsedMs = Date.now() - captureStart;
+          const flushStreamStats = (sentDirect: boolean, curCong: number) => {
+            const nowS = Date.now();
+            const spanMs = nowS - statsWindowStartedAt;
+            if (spanMs >= 3000 && ws.readyState === WebSocket.OPEN) {
+              const sec = Math.max(0.1, spanMs / 1000);
+              const avgCap = statsFramesSent + statsUnchanged > 0 ? Math.round(statsTotalCapMs / (statsFramesSent + statsUnchanged)) : 0;
+              const avgKb = statsFramesSent > 0 ? Math.round((statsTotalBytes / statsFramesSent / 1024) * 10) / 10 : 0;
+              const avgRects = statsFramesSent > 0 ? Math.round((statsTotalRects / statsFramesSent) * 10) / 10 : 0;
+              const fullPct = statsFramesSent > 0 ? Math.round((statsFullFrames * 100) / statsFramesSent) : 0;
+              try {
+                ws.send(JSON.stringify({
+                  type: 'agent:stream_stats',
+                  version: AGENT_VERSION,
+                  mode: winCaptureDaemon.getMode(),
+                  fallbackReason: winCaptureDaemon.getLastFallbackReason() || undefined,
+                  direct: sentDirect,
+                  fps: Math.round((statsFramesSent / sec) * 10) / 10,
+                  unchanged: statsUnchanged,
+                  avgCapMs: avgCap,
+                  maxCapMs: statsMaxCapMs,
+                  avgKb,
+                  avgRects,
+                  fullPct,
+                  rttMs: smoothedRttMs,
+                  cong: curCong,
+                  inFlight: inFlightFrames,
+                  quality: activeQuality,
+                }));
+              } catch {
+                // ignore
+              }
+              statsWindowStartedAt = nowS;
+              statsFramesSent = 0;
+              statsUnchanged = 0;
+              statsFullFrames = 0;
+              statsTotalBytes = 0;
+              statsTotalCapMs = 0;
+              statsTotalRects = 0;
+              statsMaxCapMs = 0;
+            }
+          };
+
           if (cap && cap.unchanged) {
             consecutiveNullCaptures = 0;
+            statsUnchanged++;
+            statsTotalCapMs += capElapsedMs;
+            if (capElapsedMs > statsMaxCapMs) statsMaxCapMs = capElapsedMs;
+            flushStreamStats(isDirectActive(), congestionLevel);
             if (idleUnchangedSinceAt === 0) idleUnchangedSinceAt = captureStart;
-            nextDelayOverride = congestionLevel > 0 ? 32 : 20;
+            nextDelayOverride = congestionLevel > 0 ? 28 : 16;
             return;
           }
 
-          if (cap && cap.jpegBuffer && cap.jpegBuffer.length > 0) {
+          const sendDirect = sendSock === directAdminWs;
+          const idLen = sendDirect ? machineIdBuf.length : 0;
+
+          if (cap && cap.rects && cap.rects.length > 0) {
+            consecutiveNullCaptures = 0;
+            idleUnchangedSinceAt = 0;
+            const w = cap.width || monW;
+            const h = cap.height || activeMon?.height || 1080;
+            let totalBatchBytes = 0;
+            let batchArea = 0;
+            try {
+              for (const r of cap.rects) {
+                if (!r.jpegBuffer || r.jpegBuffer.length === 0) continue;
+                const pkt = Buffer.allocUnsafe(39 + idLen + r.jpegBuffer.length);
+                pkt[0] = 0x41; // A
+                pkt[1] = 0x4c; // L
+                pkt[2] = 0x46; // F
+                pkt[3] = 0x32; // 2
+                pkt[4] = capturedMonitor & 0xff;
+                pkt.writeUInt16LE(idLen, 5);
+                pkt.writeUInt32LE(w >>> 0, 7);
+                pkt.writeUInt32LE(h >>> 0, 11);
+                pkt.writeDoubleLE(captureStart, 15);
+                pkt.writeUInt32LE(r.rectX >>> 0, 23);
+                pkt.writeUInt32LE(r.rectY >>> 0, 27);
+                pkt.writeUInt32LE(r.rectW >>> 0, 31);
+                pkt.writeUInt32LE(r.rectH >>> 0, 35);
+                if (idLen > 0) machineIdBuf.copy(pkt, 39);
+                r.jpegBuffer.copy(pkt, 39 + idLen);
+                sendSock.send(pkt, { binary: true });
+                totalBatchBytes += pkt.length;
+                batchArea += r.rectW * r.rectH;
+              }
+              if (totalBatchBytes > 0) {
+                needsIdleRefinement = congestionLevel > 0 || batchArea * 100 >= w * h * 35;
+                statsFramesSent++;
+                statsTotalBytes += totalBatchBytes;
+                statsTotalCapMs += capElapsedMs;
+                statsTotalRects += cap.rects.length;
+                if (capElapsedMs > statsMaxCapMs) statsMaxCapMs = capElapsedMs;
+                flushStreamStats(sendDirect, congestionLevel);
+                if (!loggedFirstFrameThisAttach) {
+                  loggedFirstFrameThisAttach = true;
+                  logAgent('INFO', `First session frame sent (${w}x${h}, rects=${cap.rects.length}, bytes=${totalBatchBytes}, direct=${sendDirect}, capMs=${capElapsedMs}, mode=${winCaptureDaemon.getMode()})`);
+                }
+                lastFrameSentAt = Date.now();
+                frameSentEntries.push({ ts: captureStart, bytes: totalBatchBytes });
+                inFlightBytes += totalBatchBytes;
+                if (frameSentEntries.length > 20) {
+                  const dropped = frameSentEntries.shift();
+                  if (dropped) inFlightBytes = Math.max(0, inFlightBytes - dropped.bytes);
+                }
+                inFlightFrames = frameSentEntries.length;
+              }
+            } catch {
+              nextDelayOverride = 50;
+            }
+          } else if (cap && cap.jpegBuffer && cap.jpegBuffer.length > 0) {
             consecutiveNullCaptures = 0;
             idleUnchangedSinceAt = 0;
             const w = cap.width || monW;
@@ -5925,14 +6158,12 @@ async function startSilentAgent(): Promise<void> {
             }
             if (doIdleRefine) {
               needsIdleRefinement = false;
-            } else if (isWanHighRtt || congestionLevel > 0 || (rw * rh * 100 >= w * h * 30)) {
+            } else if (congestionLevel > 0 || (rw * rh * 100 >= w * h * 35)) {
               needsIdleRefinement = true;
             } else {
               needsIdleRefinement = false;
             }
 
-            const sendDirect = sendSock === directAdminWs;
-            const idLen = sendDirect ? machineIdBuf.length : 0;
             let pkt: Buffer;
             if (isFull) {
               pkt = Buffer.allocUnsafe(23 + idLen + cap.jpegBuffer.length);
@@ -5968,14 +6199,21 @@ async function startSilentAgent(): Promise<void> {
 
             try {
               sendSock.send(pkt, { binary: true });
+              statsFramesSent++;
+              if (isFull) statsFullFrames++;
+              statsTotalBytes += pkt.length;
+              statsTotalCapMs += capElapsedMs;
+              statsTotalRects += 1;
+              if (capElapsedMs > statsMaxCapMs) statsMaxCapMs = capElapsedMs;
+              flushStreamStats(sendDirect, congestionLevel);
               if (!loggedFirstFrameThisAttach) {
                 loggedFirstFrameThisAttach = true;
-                logAgent('INFO', `First session frame sent (${w}x${h}, isFull=${isFull}, bytes=${cap.jpegBuffer.length}, direct=${sendDirect})`);
+                logAgent('INFO', `First session frame sent (${w}x${h}, isFull=${isFull}, bytes=${cap.jpegBuffer.length}, direct=${sendDirect}, capMs=${capElapsedMs}, mode=${winCaptureDaemon.getMode()})`);
               }
               lastFrameSentAt = Date.now();
               frameSentEntries.push({ ts: captureStart, bytes: pkt.length });
               inFlightBytes += pkt.length;
-              if (frameSentEntries.length > 16) {
+              if (frameSentEntries.length > 20) {
                 const dropped = frameSentEntries.shift();
                 if (dropped) inFlightBytes = Math.max(0, inFlightBytes - dropped.bytes);
               }
@@ -6042,7 +6280,7 @@ async function startSilentAgent(): Promise<void> {
           minRttCurWindow = rttSample;
         }
         const windowedMin = Math.min(minRttPrevWindow, minRttCurWindow);
-        baselineRttMs = Number.isFinite(windowedMin) ? Math.min(240, windowedMin) : rttSample;
+        baselineRttMs = Number.isFinite(windowedMin) ? Math.min(450, windowedMin) : rttSample;
         if (!hasRttSample) {
           hasRttSample = true;
           smoothedRttMs = rttSample;
@@ -6357,11 +6595,24 @@ async function startSilentAgent(): Promise<void> {
             loggedFirstFrameThisAttach = false;
             loggedFirstInputThisAttach = false;
             consecutiveNullCaptures = 0;
+            statsWindowStartedAt = Date.now();
+            statsFramesSent = 0;
+            statsUnchanged = 0;
+            statsFullFrames = 0;
+            statsTotalBytes = 0;
+            statsTotalCapMs = 0;
+            statsTotalRects = 0;
+            statsMaxCapMs = 0;
             pendingImmediateAfterBusy = false;
             activeStream = true;
             updateTrayState('session', adminName);
             startBorderOverlay(activeMonitorIndex);
             publishDirectEndpoints();
+            setTimeout(() => {
+              if (activeStream && !multiAdminActive && !isDirectActive()) {
+                publishDirectEndpoints();
+              }
+            }, 3500);
             scheduleNextFrame(0);
           };
 

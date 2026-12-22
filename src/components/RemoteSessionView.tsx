@@ -254,7 +254,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
       decodingRef.current = true;
       try {
         while (frameQueueRef.current.length > 0 && !unmountedRef.current) {
-          const batch = frameQueueRef.current.splice(0, 4);
+          const batch = frameQueueRef.current.splice(0, 16);
           const decoded = await Promise.all(
             batch.map(async (pkt) => {
               const canvas = screenCanvasRef.current;
@@ -305,9 +305,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
               updateCanvasFit();
             }
 
-            const ctx =
-              targetCanvas.getContext('2d', { alpha: false, desynchronized: true }) ||
-              targetCanvas.getContext('2d', { alpha: false });
+            const ctx = targetCanvas.getContext('2d', { alpha: false });
             if (ctx) {
               if (pkt.isFull) {
                 ctx.drawImage(bmp, 0, 0, pkt.width, pkt.height);
@@ -325,7 +323,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             setHasVideoFrame((prev) => (prev ? prev : true));
           }
           if (lastAckTs > 0) {
-            onFrameAck?.(machine.id, lastAckTs, frameQueueRef.current.length >= 6);
+            onFrameAck?.(machine.id, lastAckTs, frameQueueRef.current.length >= 14);
           }
           if (needKey) {
             const now = Date.now();
