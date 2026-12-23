@@ -28,16 +28,12 @@ import {
   getAuditRetentionDays,
   hashPassword,
   isEnrollmentKeyRequired,
-  isRequire2faAllEnabled,
   isSetupPasscodeRequired,
   isSetupRequired,
   issueAdminToken,
-  issuePending2faToken,
   requireAdmin,
   setAuditRetentionDays,
-  setRequire2faAllEnabled,
   verifyAdminToken,
-  verifyPending2faToken,
 } from './server/auth.ts';
 import {
   checkDatabaseHealth,
@@ -47,28 +43,16 @@ import {
   deleteMachine,
   getAdminByEmail,
   getAdminById,
-  getAdminTotpRecord,
   insertAuditLog,
   listAdmins,
   listGroups,
   pruneAuditLogs,
   queryAuditLogs,
-  resetAdminTotp,
   setAdminActive,
-  setAdminTotpConfig,
   updateAdminLastLogin,
   updateMachineMetadata,
 } from './server/db.ts';
-import {
-  SlidingRateLimiter,
-  buildOtpAuthUri,
-  consumeRecoveryCode,
-  escapeCsvCell,
-  generateQrDataUrl,
-  generateRecoveryCodes,
-  generateTotpSecret,
-  verifyTotpToken,
-} from './server/totp.ts';
+import { SlidingRateLimiter, escapeCsvCell } from './server/security-utils.ts';
 import {
   evaluateFleetAlerts,
   getAlertRules,
@@ -218,7 +202,6 @@ app.get('/api/auth/status', (req, res) => {
 
 const authLoginLimiter = new SlidingRateLimiter(5, 5 * 60_000, 15 * 60_000);
 const authSetupLimiter = new SlidingRateLimiter(5, 10 * 60_000, 15 * 60_000);
-const auth2faLimiter = new SlidingRateLimiter(5, 5 * 60_000, 15 * 60_000);
 
 function getReqIp(req: express.Request): string {
   return String(req.ip || req.socket.remoteAddress || '');
@@ -329,96 +312,17 @@ app.post('/api/auth/login', (req, res) => {
   }
   authLoginLimiter.reset(rlKey);
 
-  // Check if admin has TOTP 2FA enabled
-  const totpRec = admin.id !== 'env-master-admin' ? getAdminTotpRecord(admin.id) : null;
-  if (totpRec?.enabled && totpRec.secret) {
-    const pendingToken = issuePending2faToken(admin.id, admin.email);
-    res.json({ requires2fa: true, pendingToken, email: admin.email });
-    return;
-  }
-
   insertAuditLog({
     id: crypto.randomUUID(),
     adminId: admin.id,
     adminEmail: admin.email,
     adminName: admin.name,
     action: 'auth_login_ok',
-    details: 'Login efetuado sem 2FA',
+    details: 'Login efetuado',
     ipAddress: ip,
   });
   const token = issueAdminToken(admin);
-  res.json({ token, admin, mustSetup2fa: isRequire2faAllEnabled() && !admin.totpEnabled && admin.id !== 'env-master-admin' });
-});
-
-app.post('/api/auth/2fa/verify', (req, res) => {
-  const { pendingToken, code } = req.body as { pendingToken?: string; code?: string };
-  if (!pendingToken || !code) {
-    res.status(400).json({ error: 'Token pendente e código de verificação são obrigatórios.' });
-    return;
-  }
-  const ip = getReqIp(req);
-  const pending = verifyPending2faToken(pendingToken);
-  if (!pending) {
-    res.status(401).json({ error: 'Desafio 2FA expirado ou inválido. Faça login novamente.' });
-    return;
-  }
-  const rlKey = `2fa:${ip}:${pending.adminId}`;
-  const rl = auth2faLimiter.check(rlKey);
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfterSec));
-    res.status(429).json({ error: `Muitas tentativas de 2FA. Aguarde ${rl.retryAfterSec}s.` });
-    return;
-  }
-  const admin = getAdminById(pending.adminId);
-  const totpRec = getAdminTotpRecord(pending.adminId);
-  if (!admin || !admin.active || !totpRec?.enabled || !totpRec.secret) {
-    res.status(401).json({ error: 'Conta ou configuração 2FA inválida.' });
-    return;
-  }
-
-  let verifiedMethod = '';
-  if (verifyTotpToken(totpRec.secret, code)) {
-    verifiedMethod = 'totp';
-  } else {
-    const recRes = consumeRecoveryCode(code, totpRec.recoveryHashesJson);
-    if (recRes.valid) {
-      verifiedMethod = 'recovery_code';
-      setAdminTotpConfig(admin.id, totpRec.secret, true, JSON.stringify(recRes.remainingHashes));
-    }
-  }
-
-  if (!verifiedMethod) {
-    const failed = auth2faLimiter.recordFailure(rlKey);
-    insertAuditLog({
-      id: crypto.randomUUID(),
-      adminId: admin.id,
-      adminEmail: admin.email,
-      adminName: admin.name,
-      action: 'auth_2fa_failed',
-      details: failed.blocked ? `Bloqueio temporário ${failed.retryAfterSec}s` : 'Código TOTP/recuperação inválido',
-      ipAddress: ip,
-    });
-    res.status(failed.blocked ? 429 : 401).json({
-      error: failed.blocked
-        ? `Muitas tentativas de 2FA falharam. Aguarde ${failed.retryAfterSec}s.`
-        : 'Código 2FA ou código de recuperação inválido.',
-    });
-    return;
-  }
-
-  auth2faLimiter.reset(rlKey);
-  updateAdminLastLogin(admin.id);
-  insertAuditLog({
-    id: crypto.randomUUID(),
-    adminId: admin.id,
-    adminEmail: admin.email,
-    adminName: admin.name,
-    action: verifiedMethod === 'recovery_code' ? 'auth_login_recovery_code' : 'auth_login_2fa_ok',
-    details: verifiedMethod === 'recovery_code' ? 'Login via código de recuperação de uso único' : 'Login confirmado com 2FA TOTP',
-    ipAddress: ip,
-  });
-  const token = issueAdminToken(admin);
-  res.json({ token, admin, usedRecoveryCode: verifiedMethod === 'recovery_code' });
+  res.json({ token, admin });
 });
 
 app.post('/api/auth/logout', requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -436,114 +340,14 @@ app.post('/api/auth/logout', requireAdmin, (req: AuthenticatedRequest, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/auth/2fa/setup', requireAdmin, async (req: AuthenticatedRequest, res) => {
-  if (!req.admin || req.admin.id === 'env-master-admin') {
-    res.status(400).json({ error: 'Conta master de ambiente não suporta enroll 2FA local.' });
-    return;
-  }
-  const secret = generateTotpSecret();
-  setAdminTotpConfig(req.admin.id, secret, false, '[]');
-  const otpauthUri = buildOtpAuthUri(secret, req.admin.email, 'vDesk');
-  const qrDataUrl = await generateQrDataUrl(otpauthUri);
-  res.json({ secret, otpauthUri, qrDataUrl });
-});
-
-app.post('/api/auth/2fa/enable', requireAdmin, (req: AuthenticatedRequest, res) => {
-  if (!req.admin || req.admin.id === 'env-master-admin') {
-    res.status(400).json({ error: 'Conta inválida para 2FA.' });
-    return;
-  }
-  const { code } = req.body as { code?: string };
-  const rec = getAdminTotpRecord(req.admin.id);
-  if (!rec?.secret) {
-    res.status(400).json({ error: 'Inicie a configuração do 2FA antes de ativar.' });
-    return;
-  }
-  if (!verifyTotpToken(rec.secret, String(code || ''))) {
-    res.status(400).json({ error: 'Código de 6 dígitos inválido. Verifique o relógio do celular.' });
-    return;
-  }
-  const { plainCodes, hashes } = generateRecoveryCodes(8);
-  setAdminTotpConfig(req.admin.id, rec.secret, true, JSON.stringify(hashes));
-  insertAuditLog({
-    id: crypto.randomUUID(),
-    adminId: req.admin.id,
-    adminEmail: req.admin.email,
-    adminName: req.admin.name,
-    action: 'admin_2fa_enabled',
-    details: '2FA TOTP ativado com 8 códigos de recuperação',
-    ipAddress: getReqIp(req),
-  });
-  res.json({ ok: true, recoveryCodes: plainCodes });
-});
-
-app.post('/api/auth/2fa/disable', requireAdmin, (req: AuthenticatedRequest, res) => {
-  if (!req.admin || req.admin.id === 'env-master-admin') {
-    res.status(400).json({ error: 'Conta inválida para 2FA.' });
-    return;
-  }
-  if (isRequire2faAllEnabled()) {
-    res.status(400).json({ error: 'A política global exige 2FA ativo para todos os administradores.' });
-    return;
-  }
-  const { code } = req.body as { code?: string };
-  const rec = getAdminTotpRecord(req.admin.id);
-  if (!rec?.enabled || !rec.secret || !verifyTotpToken(rec.secret, String(code || ''))) {
-    res.status(400).json({ error: 'Informe um código TOTP válido para desativar o 2FA.' });
-    return;
-  }
-  resetAdminTotp(req.admin.id);
-  insertAuditLog({
-    id: crypto.randomUUID(),
-    adminId: req.admin.id,
-    adminEmail: req.admin.email,
-    adminName: req.admin.name,
-    action: 'admin_2fa_disabled',
-    details: '2FA TOTP desativado pelo próprio administrador',
-    ipAddress: getReqIp(req),
-  });
-  res.json({ ok: true });
-});
-
-app.post('/api/admins/:id/reset-2fa', requireAdmin, (req: AuthenticatedRequest, res) => {
-  const { id } = req.params;
-  if (!req.admin) {
-    res.status(401).json({ error: 'Não autenticado.' });
-    return;
-  }
-  if (req.admin.id === id) {
-    res.status(400).json({ error: 'Outro administrador precisa resetar seu 2FA ou use VDESK_RESET_2FA_EMAIL no servidor.' });
-    return;
-  }
-  const target = getAdminById(id);
-  if (!target) {
-    res.status(404).json({ error: 'Administrador não encontrado.' });
-    return;
-  }
-  resetAdminTotp(id);
-  insertAuditLog({
-    id: crypto.randomUUID(),
-    adminId: req.admin.id,
-    adminEmail: req.admin.email,
-    adminName: req.admin.name,
-    action: 'admin_2fa_reset',
-    details: `2FA resetado para ${target.email}`,
-    ipAddress: getReqIp(req),
-  });
-  res.json({ ok: true });
-});
-
 app.get('/api/settings/security', requireAdmin, (_req, res) => {
   res.json({
-    require2faAll: isRequire2faAllEnabled(),
     auditRetentionDays: getAuditRetentionDays(),
   });
 });
 
 app.put('/api/settings/security', requireAdmin, (req: AuthenticatedRequest, res) => {
-  const body = (req.body || {}) as { require2faAll?: boolean; auditRetentionDays?: number };
-  const require2faAll =
-    typeof body.require2faAll === 'boolean' ? setRequire2faAllEnabled(body.require2faAll) : isRequire2faAllEnabled();
+  const body = (req.body || {}) as { auditRetentionDays?: number };
   const auditRetentionDays =
     body.auditRetentionDays !== undefined ? setAuditRetentionDays(body.auditRetentionDays) : getAuditRetentionDays();
   if (req.admin) {
@@ -553,12 +357,12 @@ app.put('/api/settings/security', requireAdmin, (req: AuthenticatedRequest, res)
       adminEmail: req.admin.email,
       adminName: req.admin.name,
       action: 'security_settings_updated',
-      details: `require2faAll=${require2faAll}; auditRetentionDays=${auditRetentionDays}`,
+      details: `auditRetentionDays=${auditRetentionDays}`,
       ipAddress: getReqIp(req),
     });
   }
   runAuditPruning();
-  res.json({ require2faAll, auditRetentionDays });
+  res.json({ auditRetentionDays });
 });
 
 app.get('/api/audit-logs', requireAdmin, (req, res) => {
