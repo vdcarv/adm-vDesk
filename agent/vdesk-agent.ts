@@ -29,7 +29,7 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '2.5.0';
+const AGENT_VERSION = '2.5.1';
 const AGENT_PROTOCOL_VERSION = 2;
 const BEACON_PORT = 41234;
 const DIRECT_LAN_PORT = 19876;
@@ -719,7 +719,6 @@ internal static class CaptureHelper
     {
         if (ptr != IntPtr.Zero)
         {
-            if (showCursor)
             try { Marshal.Release(ptr); } catch { }
             ptr = IntPtr.Zero;
         }
@@ -5638,20 +5637,23 @@ function ensureCompiledHelper(
     const csOut = path.join(dir, csName);
     try {
       fs.mkdirSync(dir, { recursive: true });
-      try {
-        for (const f of fs.readdirSync(dir)) {
-          if (f.startsWith(`${parsed.name}-`) && f.endsWith('.exe') && f !== versionedExeName) {
-            try { fs.unlinkSync(path.join(dir, f)); } catch { /* in use */ }
-          }
-        }
-      } catch { /* ignore */ }
       fs.writeFileSync(csOut, desiredSource, 'utf8');
       execFileSync(
         csc,
         ['/nologo', '/optimize+', ...extraArgs, '/target:exe', `/out:${exeOut}`, ...refs.map((r) => `/reference:${r}`), csOut],
         { timeout: 30000, windowsHide: true, encoding: 'utf8' }
       );
-      if (fs.existsSync(exeOut)) return exeOut;
+      if (fs.existsSync(exeOut)) {
+        // Compile succeeded: only now remove older versioned helpers.
+        try {
+          for (const f of fs.readdirSync(dir)) {
+            if (f.startsWith(`${parsed.name}-`) && f.endsWith('.exe') && f !== versionedExeName) {
+              try { fs.unlinkSync(path.join(dir, f)); } catch { /* in use */ }
+            }
+          }
+        } catch { /* ignore */ }
+        return exeOut;
+      }
     } catch (err) {
       const e = err as { stderr?: string | Buffer; stdout?: string | Buffer; message?: string };
       const detail = String(e.stderr || e.stdout || e.message || err).trim().slice(0, 400);
@@ -5659,6 +5661,17 @@ function ensureCompiledHelper(
     }
   }
 
+  // Compile failed: fall back to a previous versioned helper instead of
+  // leaving the station with no native capture at all.
+  for (const dir of candidateDirs) {
+    try {
+      const previous = fs.readdirSync(dir)
+        .filter((f) => f.startsWith(`${parsed.name}-`) && f.endsWith('.exe'))
+        .sort()
+        .pop();
+      if (previous) return path.join(dir, previous);
+    } catch { /* ignore */ }
+  }
   const legacyExe = resolveWindowsScript(exeName);
   if (fs.existsSync(legacyExe)) return legacyExe;
   return null;
