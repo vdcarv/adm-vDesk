@@ -1126,8 +1126,6 @@ export default function App() {
               currentAdminId={admin.id}
               onCreateAdmin={handleCreateAdmin}
               onToggleAdminStatus={handleToggleAdminStatus}
-              authFetch={authFetch}
-              onRefreshAdmins={loadInitialData}
             />
           )}
 

@@ -103,49 +103,6 @@ export function issueAdminToken(admin: AdminUser): string {
   return `${encoded}.${signature}`;
 }
 
-export function issuePending2faToken(adminId: string, email: string, ttlMs = 5 * 60 * 1000): string {
-  const payload = Buffer.from(
-    JSON.stringify({ sub: adminId, email, purpose: '2fa_pending', exp: Date.now() + ttlMs }),
-    'utf8'
-  ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SIGNING_SECRET).update(payload).digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-export function verifyPending2faToken(token: string | undefined | null): { adminId: string; email: string } | null {
-  if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [payload, sig] = parts;
-  const expected = crypto.createHmac('sha256', SIGNING_SECRET).update(payload).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      sub?: string;
-      email?: string;
-      purpose?: string;
-      exp?: number;
-    };
-    if (parsed.purpose !== '2fa_pending' || !parsed.sub || !parsed.email || !parsed.exp || parsed.exp < Date.now()) {
-      return null;
-    }
-    return { adminId: parsed.sub, email: parsed.email };
-  } catch {
-    return null;
-  }
-}
-
-export function isRequire2faAllEnabled(): boolean {
-  return getSetting('require_2fa_all') === '1';
-}
-
-export function setRequire2faAllEnabled(enabled: boolean): boolean {
-  setSetting('require_2fa_all', enabled ? '1' : '0');
-  return enabled;
-}
-
 export function getAuditRetentionDays(): number {
   const raw = Number(getSetting('audit_retention_days') || 90);
   return Math.max(7, Math.min(3650, Number.isFinite(raw) ? Math.floor(raw) : 90));

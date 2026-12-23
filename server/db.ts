@@ -150,9 +150,6 @@ interface AdminRow {
   active: number;
   created_at: string;
   last_login_at: string | null;
-  totp_secret?: string | null;
-  totp_enabled?: number;
-  totp_recovery_hashes?: string | null;
 }
 
 interface MachineRow {
@@ -213,28 +210,17 @@ for (const row of missingCodeRows) {
   db.prepare('UPDATE machines SET access_code = ? WHERE id = ?').run(generateUniqueAccessCode(), row.id);
 }
 
-// Safe Phase 5 migrations for admin TOTP 2FA columns
-for (const sql of [
-  "ALTER TABLE admins ADD COLUMN totp_secret TEXT",
-  "ALTER TABLE admins ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
-  "ALTER TABLE admins ADD COLUMN totp_recovery_hashes TEXT NOT NULL DEFAULT '[]'",
-]) {
-  try {
-    db.exec(sql);
-  } catch {
-    // column already exists
+// Remove legacy two-factor columns from databases created by older versions.
+// Guarded by PRAGMA table_info so fresh and already-migrated databases are no-ops.
+{
+  const adminColumns = db.prepare('PRAGMA table_info(admins)').all() as unknown as Array<{ name: string }>;
+  const existing = new Set(adminColumns.map((c) => c.name));
+  for (const column of ['totp_secret', 'totp_enabled', 'totp_recovery_hashes']) {
+    if (existing.has(column)) {
+      db.exec(`ALTER TABLE admins DROP COLUMN ${column}`);
+    }
   }
-}
-
-// Optional operator recovery escape hatch via environment variable
-const reset2faEmail = process.env.VDESK_RESET_2FA_EMAIL?.trim().toLowerCase();
-if (reset2faEmail) {
-  const res = db
-    .prepare("UPDATE admins SET totp_secret = NULL, totp_enabled = 0, totp_recovery_hashes = '[]' WHERE lower(email) = ?")
-    .run(reset2faEmail);
-  if (res.changes > 0) {
-    console.log(`[vDesk security] 2FA reset via VDESK_RESET_2FA_EMAIL for ${reset2faEmail}`);
-  }
+  db.prepare("DELETE FROM app_settings WHERE key = 'require_2fa_all'").run();
 }
 
 function mapAdmin(row: AdminRow): AdminUser {
@@ -246,42 +232,7 @@ function mapAdmin(row: AdminRow): AdminUser {
     active: row.active === 1,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
-    totpEnabled: row.totp_enabled === 1,
   };
-}
-
-export function getAdminTotpRecord(id: string): {
-  secret: string | null;
-  enabled: boolean;
-  recoveryHashesJson: string;
-} | null {
-  const row = db
-    .prepare('SELECT totp_secret, totp_enabled, totp_recovery_hashes FROM admins WHERE id = ?')
-    .get(id) as { totp_secret?: string | null; totp_enabled?: number; totp_recovery_hashes?: string | null } | undefined;
-  if (!row) return null;
-  return {
-    secret: row.totp_secret || null,
-    enabled: row.totp_enabled === 1,
-    recoveryHashesJson: row.totp_recovery_hashes || '[]',
-  };
-}
-
-export function setAdminTotpConfig(
-  id: string,
-  secret: string | null,
-  enabled: boolean,
-  recoveryHashesJson: string
-): void {
-  db.prepare(
-    'UPDATE admins SET totp_secret = ?, totp_enabled = ?, totp_recovery_hashes = ? WHERE id = ?'
-  ).run(secret, enabled ? 1 : 0, recoveryHashesJson, id);
-}
-
-export function resetAdminTotp(id: string): boolean {
-  const res = db
-    .prepare("UPDATE admins SET totp_secret = NULL, totp_enabled = 0, totp_recovery_hashes = '[]' WHERE id = ?")
-    .run(id);
-  return res.changes > 0;
 }
 
 // Safe Phase 6 migrations for telemetry columns and alerts table

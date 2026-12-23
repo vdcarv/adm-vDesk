@@ -163,7 +163,6 @@ export interface AdminUser {
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;
-  totpEnabled?: boolean;
 }
 
 export interface AuditLogFilter {
