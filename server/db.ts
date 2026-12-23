@@ -3,6 +3,9 @@ import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AdminUser,
+  AgentUpdateStatus,
+  AlertRecord,
+  AuditLogFilter,
   AuditLogRecord,
   EnrollmentKeyRecord,
   GroupRecord,
@@ -98,19 +101,28 @@ db.exec(`
     reachability TEXT NOT NULL DEFAULT 'online',
     last_discovered_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
-// Migrate existing databases to include require_consent and access_code columns safely
-try {
-  db.exec(`ALTER TABLE machines ADD COLUMN require_consent INTEGER NOT NULL DEFAULT 0;`);
-} catch {
-  // column already exists
-}
-try {
-  db.exec(`ALTER TABLE machines ADD COLUMN access_code TEXT NOT NULL DEFAULT '';`);
-} catch {
-  // column already exists
-}
+// Migrate existing databases to include require_consent, access_code, and agent update columns safely
+const safeAlter = (sql: string) => {
+  try {
+    db.exec(sql);
+  } catch {
+    // column already exists
+  }
+};
+safeAlter(`ALTER TABLE machines ADD COLUMN require_consent INTEGER NOT NULL DEFAULT 0;`);
+safeAlter(`ALTER TABLE machines ADD COLUMN access_code TEXT NOT NULL DEFAULT '';`);
+safeAlter(`ALTER TABLE machines ADD COLUMN agent_update_status TEXT NOT NULL DEFAULT 'idle';`);
+safeAlter(`ALTER TABLE machines ADD COLUMN agent_update_target TEXT NOT NULL DEFAULT '';`);
+safeAlter(`ALTER TABLE machines ADD COLUMN agent_update_message TEXT NOT NULL DEFAULT '';`);
+safeAlter(`ALTER TABLE machines ADD COLUMN agent_update_at TEXT;`);
 
 // Ensure all machines start offline cleanly on server boot until agents reconnect
 db.exec(`UPDATE machines SET status = 'offline' WHERE status != 'offline';`);
@@ -138,6 +150,9 @@ interface AdminRow {
   active: number;
   created_at: string;
   last_login_at: string | null;
+  totp_secret?: string | null;
+  totp_enabled?: number;
+  totp_recovery_hashes?: string | null;
 }
 
 interface MachineRow {
@@ -157,6 +172,15 @@ interface MachineRow {
   require_consent?: number;
   last_seen_at: string;
   created_at: string;
+  agent_update_status?: string;
+  agent_update_target?: string;
+  agent_update_message?: string;
+  agent_update_at?: string | null;
+  mac_address?: string | null;
+  free_disk_gb?: number | null;
+  total_disk_gb?: number | null;
+  disk_used_pct?: number | null;
+  uptime_sec?: number | null;
 }
 
 export function normalizeAccessCode(raw: string): string {
@@ -189,6 +213,30 @@ for (const row of missingCodeRows) {
   db.prepare('UPDATE machines SET access_code = ? WHERE id = ?').run(generateUniqueAccessCode(), row.id);
 }
 
+// Safe Phase 5 migrations for admin TOTP 2FA columns
+for (const sql of [
+  "ALTER TABLE admins ADD COLUMN totp_secret TEXT",
+  "ALTER TABLE admins ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE admins ADD COLUMN totp_recovery_hashes TEXT NOT NULL DEFAULT '[]'",
+]) {
+  try {
+    db.exec(sql);
+  } catch {
+    // column already exists
+  }
+}
+
+// Optional operator recovery escape hatch via environment variable
+const reset2faEmail = process.env.VDESK_RESET_2FA_EMAIL?.trim().toLowerCase();
+if (reset2faEmail) {
+  const res = db
+    .prepare("UPDATE admins SET totp_secret = NULL, totp_enabled = 0, totp_recovery_hashes = '[]' WHERE lower(email) = ?")
+    .run(reset2faEmail);
+  if (res.changes > 0) {
+    console.log(`[vDesk security] 2FA reset via VDESK_RESET_2FA_EMAIL for ${reset2faEmail}`);
+  }
+}
+
 function mapAdmin(row: AdminRow): AdminUser {
   return {
     id: row.id,
@@ -198,7 +246,69 @@ function mapAdmin(row: AdminRow): AdminUser {
     active: row.active === 1,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
+    totpEnabled: row.totp_enabled === 1,
   };
+}
+
+export function getAdminTotpRecord(id: string): {
+  secret: string | null;
+  enabled: boolean;
+  recoveryHashesJson: string;
+} | null {
+  const row = db
+    .prepare('SELECT totp_secret, totp_enabled, totp_recovery_hashes FROM admins WHERE id = ?')
+    .get(id) as { totp_secret?: string | null; totp_enabled?: number; totp_recovery_hashes?: string | null } | undefined;
+  if (!row) return null;
+  return {
+    secret: row.totp_secret || null,
+    enabled: row.totp_enabled === 1,
+    recoveryHashesJson: row.totp_recovery_hashes || '[]',
+  };
+}
+
+export function setAdminTotpConfig(
+  id: string,
+  secret: string | null,
+  enabled: boolean,
+  recoveryHashesJson: string
+): void {
+  db.prepare(
+    'UPDATE admins SET totp_secret = ?, totp_enabled = ?, totp_recovery_hashes = ? WHERE id = ?'
+  ).run(secret, enabled ? 1 : 0, recoveryHashesJson, id);
+}
+
+export function resetAdminTotp(id: string): boolean {
+  const res = db
+    .prepare("UPDATE admins SET totp_secret = NULL, totp_enabled = 0, totp_recovery_hashes = '[]' WHERE id = ?")
+    .run(id);
+  return res.changes > 0;
+}
+
+// Safe Phase 6 migrations for telemetry columns and alerts table
+for (const sql of [
+  'ALTER TABLE machines ADD COLUMN mac_address TEXT',
+  'ALTER TABLE machines ADD COLUMN free_disk_gb REAL',
+  'ALTER TABLE machines ADD COLUMN total_disk_gb REAL',
+  'ALTER TABLE machines ADD COLUMN disk_used_pct REAL',
+  'ALTER TABLE machines ADD COLUMN uptime_sec INTEGER',
+  `CREATE TABLE IF NOT EXISTS alerts (
+    id TEXT PRIMARY KEY,
+    dedup_key TEXT NOT NULL UNIQUE,
+    machine_id TEXT NOT NULL,
+    machine_hostname TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'warn',
+    message TEXT NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  )`,
+]) {
+  try {
+    db.exec(sql);
+  } catch {
+    // already exists
+  }
 }
 
 function mapMachine(row: MachineRow): MachineRecord {
@@ -225,7 +335,120 @@ function mapMachine(row: MachineRow): MachineRecord {
     requireConsent: row.require_consent === 1,
     lastSeenAt: row.last_seen_at,
     createdAt: row.created_at,
+    updateStatus: (row.agent_update_status as AgentUpdateStatus) || 'idle',
+    updateTargetVersion: row.agent_update_target || null,
+    updateMessage: row.agent_update_message || null,
+    updateUpdatedAt: row.agent_update_at || null,
+    macAddress: row.mac_address || null,
+    freeDiskGb: typeof row.free_disk_gb === 'number' ? row.free_disk_gb : null,
+    totalDiskGb: typeof row.total_disk_gb === 'number' ? row.total_disk_gb : null,
+    diskUsedPct: typeof row.disk_used_pct === 'number' ? row.disk_used_pct : null,
+    uptimeSec: typeof row.uptime_sec === 'number' ? row.uptime_sec : null,
   };
+}
+
+export function updateMachineTelemetry(
+  id: string,
+  telemetry: {
+    macAddress?: string | null;
+    freeDiskGb?: number | null;
+    totalDiskGb?: number | null;
+    diskUsedPct?: number | null;
+    uptimeSec?: number | null;
+  }
+): void {
+  const mac = telemetry.macAddress && telemetry.macAddress.trim() ? telemetry.macAddress.trim().toUpperCase() : null;
+  const freeDisk = typeof telemetry.freeDiskGb === 'number' && Number.isFinite(telemetry.freeDiskGb) ? telemetry.freeDiskGb : null;
+  const totalDisk = typeof telemetry.totalDiskGb === 'number' && Number.isFinite(telemetry.totalDiskGb) ? telemetry.totalDiskGb : null;
+  const diskPct = typeof telemetry.diskUsedPct === 'number' && Number.isFinite(telemetry.diskUsedPct) ? telemetry.diskUsedPct : null;
+  const uptime = typeof telemetry.uptimeSec === 'number' && Number.isFinite(telemetry.uptimeSec) ? Math.max(0, Math.floor(telemetry.uptimeSec)) : null;
+  db.prepare(
+    `UPDATE machines
+     SET mac_address = COALESCE(?, mac_address),
+         free_disk_gb = COALESCE(?, free_disk_gb),
+         total_disk_gb = COALESCE(?, total_disk_gb),
+         disk_used_pct = COALESCE(?, disk_used_pct),
+         uptime_sec = COALESCE(?, uptime_sec)
+     WHERE id = ?`
+  ).run(mac, freeDisk, totalDisk, diskPct, uptime, id);
+}
+
+export function upsertAlert(params: {
+  dedupKey: string;
+  machineId: string;
+  machineHostname: string;
+  kind: AlertRecord['kind'];
+  severity: AlertRecord['severity'];
+  message: string;
+}): { created: boolean } {
+  const existing = db
+    .prepare('SELECT id, resolved FROM alerts WHERE dedup_key = ?')
+    .get(params.dedupKey) as { id: string; resolved: number } | undefined;
+  const now = new Date().toISOString();
+  if (!existing) {
+    db.prepare(
+      `INSERT INTO alerts (id, dedup_key, machine_id, machine_hostname, kind, severity, message, resolved, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`
+    ).run(
+      `alt-${crypto.randomUUID().slice(0, 12)}`,
+      params.dedupKey,
+      params.machineId,
+      params.machineHostname,
+      params.kind,
+      params.severity,
+      params.message,
+      now
+    );
+    return { created: true };
+  }
+  if (existing.resolved === 1) {
+    db.prepare(
+      'UPDATE alerts SET severity = ?, message = ?, resolved = 0, created_at = ?, resolved_at = NULL WHERE id = ?'
+    ).run(params.severity, params.message, now, existing.id);
+    return { created: true };
+  }
+  db.prepare('UPDATE alerts SET severity = ?, message = ?, machine_hostname = ? WHERE id = ?').run(
+    params.severity,
+    params.message,
+    params.machineHostname,
+    existing.id
+  );
+  return { created: false };
+}
+
+export function resolveAlertByKey(dedupKey: string): void {
+  db.prepare('UPDATE alerts SET resolved = 1, resolved_at = ? WHERE dedup_key = ? AND resolved = 0').run(
+    new Date().toISOString(),
+    dedupKey
+  );
+}
+
+export function listAlerts(includeResolved = false): AlertRecord[] {
+  const sql = includeResolved
+    ? 'SELECT * FROM alerts ORDER BY resolved ASC, created_at DESC LIMIT 200'
+    : 'SELECT * FROM alerts WHERE resolved = 0 ORDER BY created_at DESC LIMIT 200';
+  const rows = db.prepare(sql).all() as unknown as Array<{
+    id: string;
+    machine_id: string;
+    machine_hostname: string;
+    kind: AlertRecord['kind'];
+    severity: AlertRecord['severity'];
+    message: string;
+    resolved: number;
+    created_at: string;
+    resolved_at: string | null;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    machineId: r.machine_id,
+    machineHostname: r.machine_hostname,
+    kind: r.kind,
+    severity: r.severity,
+    message: r.message,
+    resolved: r.resolved === 1,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at,
+  }));
 }
 
 export function getAdminCount(): number {
@@ -434,6 +657,35 @@ export function setMachineStatus(id: string, status: MachineStatus, locked?: boo
   }
 }
 
+export function setMachineUpdateStatus(
+  id: string,
+  status: AgentUpdateStatus,
+  targetVersion = '',
+  message = ''
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE machines
+     SET agent_update_status = ?, agent_update_target = ?, agent_update_message = ?, agent_update_at = ?
+     WHERE id = ?`
+  ).run(status, targetVersion.slice(0, 40), message.slice(0, 400), now, id);
+}
+
+export function getSetting(key: string): string | null {
+  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  return row ? row.value : null;
+}
+
+export function setSetting(key: string, value: string): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).run(key, value, now);
+}
+
 export function deleteMachine(id: string): boolean {
   const res = db.prepare('DELETE FROM machines WHERE id = ?').run(id);
   return res.changes > 0;
@@ -545,9 +797,41 @@ export function insertAuditLog(entry: {
 }
 
 export function listAuditLogs(limit = 200): AuditLogRecord[] {
+  return queryAuditLogs({ limit });
+}
+
+export function queryAuditLogs(filter: AuditLogFilter = {}): AuditLogRecord[] {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (filter.from) {
+    clauses.push('created_at >= ?');
+    params.push(filter.from);
+  }
+  if (filter.to) {
+    clauses.push('created_at <= ?');
+    params.push(filter.to);
+  }
+  if (filter.adminId) {
+    clauses.push('(admin_id = ? OR lower(admin_email) = lower(?))');
+    params.push(filter.adminId, filter.adminId);
+  }
+  if (filter.machineId) {
+    clauses.push('(machine_id = ? OR lower(COALESCE(machine_hostname, \'\')) LIKE lower(?))');
+    params.push(filter.machineId, `%${filter.machineId}%`);
+  }
+  if (filter.action) {
+    clauses.push('lower(action) LIKE lower(?)');
+    params.push(`%${filter.action}%`);
+  }
+
+  const limit = Math.max(1, Math.min(5000, Number(filter.limit || 200)));
+  params.push(limit);
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
-    .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
-    .all(limit) as unknown as Array<{
+    .prepare(`SELECT * FROM audit_logs ${where} ORDER BY created_at DESC LIMIT ?`)
+    .all(...params) as unknown as Array<{
       id: string;
       admin_id: string;
       admin_email: string;
@@ -571,6 +855,13 @@ export function listAuditLogs(limit = 200): AuditLogRecord[] {
     ipAddress: r.ip_address,
     createdAt: r.created_at,
   }));
+}
+
+export function pruneAuditLogs(retentionDays: number): number {
+  const days = Math.max(7, Math.min(3650, Math.floor(retentionDays || 90)));
+  const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+  const res = db.prepare('DELETE FROM audit_logs WHERE created_at < ?').run(cutoff);
+  return Number(res.changes);
 }
 
 export interface StoredNetworkDevice {

@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AdminUser,
+  AgentUpdateWindowConfig,
+  AlertRecord,
+  AlertRuleConfig,
   BatchActionType,
+  FailoverConfig,
   FramePayload,
   GroupRecord,
   MachineRecord,
@@ -14,10 +18,13 @@ import type {
   RemoteInputEvent,
   RemoteProcessListResult,
   RemoteTerminalResult,
+  SessionStreamStats,
 } from '../shared/protocol.ts';
+import { AuditLogView } from './components/AuditLogView.tsx';
 import { AuthGate } from './components/AuthGate.tsx';
 import { DownloadStationView } from './components/DownloadStationView.tsx';
 import { NetworkDiscoveryView } from './components/NetworkDiscoveryView.tsx';
+import { PlaybooksView } from './components/PlaybooksView.tsx';
 import { type BinaryFramePacket, RemoteSessionView } from './components/RemoteSessionView.tsx';
 import { type NavSection, Sidebar } from './components/Sidebar.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
@@ -38,9 +45,17 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
     title: 'PCs na Rede da Empresa',
     subtitle: 'Computadores detectados na rede corporativa e acesso imediato',
   },
+  playbooks: {
+    title: 'Playbooks de Correção',
+    subtitle: 'Ações padronizadas com um clique, scripts customizados e execução agendada',
+  },
   team: {
     title: 'Equipe de TI',
     subtitle: 'Administradores de TI autorizados a operar o vDesk',
+  },
+  audit: {
+    title: 'Auditoria e Segurança',
+    subtitle: 'Registro completo de acessos, sessões remotas, comandos e alterações administrativas',
   },
   download: {
     title: 'Baixar vDesk para Estações',
@@ -66,11 +81,33 @@ export default function App() {
   const [networkScanning, setNetworkScanning] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [isWindowsServer, setIsWindowsServer] = useState(false);
+  const [latestAgentVersion, setLatestAgentVersion] = useState<string>('');
+  const [updateWindow, setUpdateWindow] = useState<AgentUpdateWindowConfig>({
+    enabled: false,
+    startHour: 2,
+    endHour: 5,
+  });
+  const [failoverConfig, setFailoverConfig] = useState<FailoverConfig>({
+    backupServerUrls: [],
+    failoverDelayMs: 30000,
+    primaryDwellMs: 60000,
+  });
+  const [alerts, setAlerts] = useState<AlertRecord[]>([]);
+  const [alertRules, setAlertRules] = useState<AlertRuleConfig>({
+    offlineMinutes: 30,
+    businessHourStart: 8,
+    businessHourEnd: 18,
+    diskPctThreshold: 85,
+    alertOutdated: true,
+    alertUpdateFail: true,
+    alertOnBackup: true,
+  });
 
   const [activeSessionMachineId, setActiveSessionMachineId] = useState<string | null>(null);
   const [consentPending, setConsentPending] = useState(false);
   const [latestFrame, setLatestFrame] = useState<FramePayload | null>(null);
   const [sessionRttMs, setSessionRttMs] = useState<number | null>(null);
+  const [sessionStreamStats, setSessionStreamStats] = useState<SessionStreamStats | null>(null);
   const [remoteClipboard, setRemoteClipboard] = useState<string | null>(null);
   const [fsListResult, setFsListResult] = useState<RemoteFsListResult | null>(null);
   const [fsDownloadResult, setFsDownloadResult] = useState<RemoteFileDownloadResult | null>(null);
@@ -164,11 +201,14 @@ export default function App() {
   const loadInitialData = useCallback(async () => {
     if (!token) return;
     try {
-      const [mRes, admRes, nRes, capRes] = await Promise.all([
+      const [mRes, admRes, nRes, capRes, updRes, foRes, altRes] = await Promise.all([
         authFetch('/api/machines'),
         authFetch('/api/admins'),
         authFetch('/api/network/devices'),
         authFetch('/api/download/capabilities'),
+        authFetch('/api/agent/update-manifest'),
+        authFetch('/api/settings/failover'),
+        authFetch('/api/alerts'),
       ]);
 
       if (mRes.ok) {
@@ -191,6 +231,23 @@ export default function App() {
       if (capRes.ok) {
         const capData = (await capRes.json()) as { isWindowsServer?: boolean };
         setIsWindowsServer(Boolean(capData.isWindowsServer));
+      }
+      if (updRes.ok) {
+        const updData = (await updRes.json()) as {
+          latestVersion?: string;
+          window?: AgentUpdateWindowConfig;
+        };
+        if (updData.latestVersion) setLatestAgentVersion(updData.latestVersion);
+        if (updData.window) setUpdateWindow(updData.window);
+      }
+      if (foRes.ok) {
+        const foData = (await foRes.json()) as { failover?: FailoverConfig };
+        if (foData.failover) setFailoverConfig(foData.failover);
+      }
+      if (altRes.ok) {
+        const altData = (await altRes.json()) as { alerts?: AlertRecord[]; rules?: AlertRuleConfig };
+        if (Array.isArray(altData.alerts)) setAlerts(altData.alerts);
+        if (altData.rules) setAlertRules(altData.rules);
       }
     } catch {
       // handled gracefully
@@ -358,6 +415,12 @@ export default function App() {
             }
             break;
           }
+          case 'session:stream_stats': {
+            if (String(msg.machineId || '') === activeSessionIdRef.current) {
+              setSessionStreamStats(msg as unknown as SessionStreamStats);
+            }
+            break;
+          }
           case 'session:fs_list_result': {
             setFsListResult(msg as unknown as RemoteFsListResult);
             break;
@@ -478,6 +541,9 @@ export default function App() {
             setActiveSessionMachineId(null);
             setLatestFrame(null);
             setSessionRttMs(null);
+    setSessionStreamStats(null);
+    setSessionStreamStats(null);
+            setSessionStreamStats(null);
             if (typeof msg.error === 'string' || typeof msg.reason === 'string') {
               setSessionError(String(msg.error || msg.reason));
               setTimeout(() => setSessionError(null), 5000);
@@ -527,6 +593,12 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    if (token) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
     closeDirectSession();
     activeSessionIdRef.current = null;
     adminWsRef.current?.close();
@@ -561,6 +633,7 @@ export default function App() {
         machineId: machine.id,
         monitorIndex: 0,
         quality: 'balanced',
+        hideRemoteCursor: true,
         requireConsent:
           typeof requireConsent === 'boolean'
             ? requireConsent || machine.requireConsent
@@ -653,7 +726,7 @@ export default function App() {
     );
   };
 
-  const handleUpdateSessionConfig = (monitorIndex: number, quality: QualityPreset) => {
+  const handleUpdateSessionConfig = (monitorIndex: number, quality: QualityPreset, hideRemoteCursor?: boolean) => {
     activeSessionMonitorRef.current = monitorIndex;
     activeSessionQualityRef.current = quality;
     const sock = getSessionTransport(activeSessionMachineId);
@@ -663,6 +736,7 @@ export default function App() {
       machineId: activeSessionMachineId,
       monitorIndex,
       quality,
+      ...(typeof hideRemoteCursor === 'boolean' ? { hideRemoteCursor } : {}),
     });
     sock.send(payload);
     if (adminWsRef.current && adminWsRef.current !== sock && adminWsRef.current.readyState === WebSocket.OPEN) {
@@ -967,6 +1041,55 @@ export default function App() {
               mode={activeSection}
               machines={machines}
               groups={groups}
+              latestAgentVersion={latestAgentVersion}
+              updateWindow={updateWindow}
+              onTriggerAgentUpdate={async (params) => {
+                await authFetch('/api/agent/update-trigger', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(params),
+                });
+              }}
+              onSaveUpdateWindow={async (cfg) => {
+                const res = await authFetch('/api/agent/update-window', {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(cfg),
+                });
+                if (res.ok) {
+                  const data = (await res.json()) as { window: AgentUpdateWindowConfig };
+                  setUpdateWindow(data.window);
+                }
+              }}
+              failoverConfig={failoverConfig}
+              onSaveFailoverConfig={async (cfg) => {
+                const res = await authFetch('/api/settings/failover', {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(cfg),
+                });
+                const data = (await res.json()) as { failover?: FailoverConfig; error?: string };
+                if (!res.ok) return data.error || 'Erro ao salvar failover.';
+                if (data.failover) setFailoverConfig(data.failover);
+                return null;
+              }}
+              alerts={alerts}
+              alertRules={alertRules}
+              onSaveAlertRules={async (rules) => {
+                const res = await authFetch('/api/settings/alerts', {
+                  method: 'PUT',
+                  body: JSON.stringify(rules),
+                });
+                if (res.ok) {
+                  const data = (await res.json()) as { rules: AlertRuleConfig };
+                  setAlertRules(data.rules);
+                }
+              }}
+              onWakeMachine={async (machineId) => {
+                const res = await authFetch(`/api/machines/${machineId}/wol`, { method: 'POST' });
+                const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+                return { ok: Boolean(data.ok), message: data.message || data.error || 'Sem resposta.' };
+              }}
               onConnectMachine={handleConnectMachine}
               onConnectByAccessCode={handleConnectByAccessCode}
               onBatchAction={handleBatchAction}
@@ -989,13 +1112,27 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'playbooks' && (
+            <PlaybooksView
+              machines={machines}
+              groups={groups}
+              authFetch={authFetch}
+            />
+          )}
+
           {activeSection === 'team' && (
             <TeamManagementView
               admins={adminsList}
               currentAdminId={admin.id}
               onCreateAdmin={handleCreateAdmin}
               onToggleAdminStatus={handleToggleAdminStatus}
+              authFetch={authFetch}
+              onRefreshAdmins={loadInitialData}
             />
+          )}
+
+          {activeSection === 'audit' && token && (
+            <AuditLogView authFetch={authFetch} token={token} />
           )}
 
           <div className={activeSection === 'download' ? 'space-y-6' : 'hidden'}>
@@ -1024,6 +1161,7 @@ export default function App() {
           consentPending={consentPending}
           latestFrame={latestFrame}
           sessionRttMs={sessionRttMs}
+          sessionStreamStats={sessionStreamStats}
           onRegisterFrameHandler={handleRegisterFrameHandler}
           onFrameAck={handleFrameAck}
           onRequestKeyframe={handleRequestKeyframe}

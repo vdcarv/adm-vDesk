@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { getFailoverConfig } from './failover.ts';
 
 export function buildServerConfiguratorBat(defaultPort = 3000): string {
   const psScript = `
@@ -1653,6 +1654,12 @@ export function buildWindowsExeGeneratorBat(params: {
   if (params.enrollmentKey) {
     agentConfig.enrollmentKey = params.enrollmentKey;
   }
+  const failoverCfg = getFailoverConfig();
+  if (failoverCfg.backupServerUrls.length > 0) {
+    agentConfig.backupServerUrls = failoverCfg.backupServerUrls;
+    agentConfig.failoverDelayMs = failoverCfg.failoverDelayMs;
+    agentConfig.primaryDwellMs = failoverCfg.primaryDwellMs;
+  }
 
   const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -1856,6 +1863,12 @@ export async function compileWindowsExeOnServer(params: {
       };
       if (params.enrollmentKey) {
         stationCfg.enrollmentKey = params.enrollmentKey;
+      }
+      const failoverCfg = getFailoverConfig();
+      if (failoverCfg.backupServerUrls.length > 0) {
+        stationCfg.backupServerUrls = failoverCfg.backupServerUrls;
+        stationCfg.failoverDelayMs = failoverCfg.failoverDelayMs;
+        stationCfg.primaryDwellMs = failoverCfg.primaryDwellMs;
       }
       fs.writeFileSync(cfgPath, JSON.stringify(stationCfg, null, 2), 'utf8');
       fs.writeFileSync(agentPath, params.agentBundleJs || '', 'utf8');

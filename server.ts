@@ -5,6 +5,14 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { buildSelfContainedBatInstaller, getCompiledAgentBundle } from './server/agent-bundle.ts';
+import {
+  getAgentUpdateManifest,
+  getLatestAgentVersion,
+  getSignedAgentBundle,
+  isAgentOutdated,
+  setUpdateWindowConfig,
+  verifyAgentUpdateToken,
+} from './server/agent-update.ts';
 import { buildAllInOneWindowsInstallerBat } from './server/full-installer.ts';
 import {
   buildServerConfiguratorBat,
@@ -17,13 +25,19 @@ import {
   SetupAuthorizationError,
   authenticateAdminCredentials,
   claimFirstAdmin,
+  getAuditRetentionDays,
   hashPassword,
   isEnrollmentKeyRequired,
+  isRequire2faAllEnabled,
   isSetupPasscodeRequired,
   isSetupRequired,
   issueAdminToken,
+  issuePending2faToken,
   requireAdmin,
+  setAuditRetentionDays,
+  setRequire2faAllEnabled,
   verifyAdminToken,
+  verifyPending2faToken,
 } from './server/auth.ts';
 import {
   checkDatabaseHealth,
@@ -32,19 +46,60 @@ import {
   createGroup,
   deleteMachine,
   getAdminByEmail,
+  getAdminById,
+  getAdminTotpRecord,
+  insertAuditLog,
   listAdmins,
   listGroups,
+  pruneAuditLogs,
+  queryAuditLogs,
+  resetAdminTotp,
   setAdminActive,
+  setAdminTotpConfig,
+  updateAdminLastLogin,
   updateMachineMetadata,
 } from './server/db.ts';
+import {
+  SlidingRateLimiter,
+  buildOtpAuthUri,
+  consumeRecoveryCode,
+  escapeCsvCell,
+  generateQrDataUrl,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  verifyTotpToken,
+} from './server/totp.ts';
+import {
+  evaluateFleetAlerts,
+  getAlertRules,
+  setAlertRules,
+} from './server/alerts.ts';
+import { getFailoverConfig, setFailoverConfig } from './server/failover.ts';
 import { startLanBeacon, stopLanBeacon } from './server/lan-beacon.ts';
 import { getMergedNetworkDevices, runNetworkDiscoveryScan } from './server/network-scanner.ts';
 import {
+  cancelPlaybookRun,
+  createCustomPlaybook,
+  createPlaybookRun,
+  deleteCustomPlaybook,
+  getDueScheduledPlaybookRunIds,
+  getPlaybookById,
+  getPlaybookRun,
+  listPlaybookRuns,
+  listPlaybooks,
+  resolvePlaybookScript,
+} from './server/playbooks.ts';
+import {
   attachWebSocketHub,
+  broadcastFailoverConfig,
   broadcastMachinesSnapshot,
+  clearPlaybookRunTimers,
   closeWebSocketHub,
+  dispatchAgentUpdate,
+  dispatchPlaybookRun,
   getEnrichedMachineByAccessCode,
   getEnrichedMachines,
+  sendWolViaPeerOrServer,
 } from './server/ws-hub.ts';
 
 dotenv.config();
@@ -161,7 +216,35 @@ app.get('/api/auth/status', (req, res) => {
   });
 });
 
+const authLoginLimiter = new SlidingRateLimiter(5, 5 * 60_000, 15 * 60_000);
+const authSetupLimiter = new SlidingRateLimiter(5, 10 * 60_000, 15 * 60_000);
+const auth2faLimiter = new SlidingRateLimiter(5, 5 * 60_000, 15 * 60_000);
+
+function getReqIp(req: express.Request): string {
+  return String(req.ip || req.socket.remoteAddress || '');
+}
+
+// Run audit log retention pruning on boot and every 6 hours
+function runAuditPruning(): void {
+  try {
+    const removed = pruneAuditLogs(getAuditRetentionDays());
+    if (removed > 0) console.log(`[vDesk audit] Removed ${removed} expired audit log(s)`);
+  } catch {
+    // ignore
+  }
+}
+runAuditPruning();
+const auditPruneTimer = setInterval(runAuditPruning, 6 * 60 * 60 * 1000);
+auditPruneTimer.unref?.();
+
 app.post('/api/auth/setup', (req, res) => {
+  const ip = getReqIp(req);
+  const rl = authSetupLimiter.check(`setup:${ip}`);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({ error: `Muitas tentativas. Aguarde ${rl.retryAfterSec}s para tentar novamente.` });
+    return;
+  }
   try {
     if (!isSetupRequired()) {
       res.status(409).json({ error: 'O administrador inicial já foi configurado.' });
@@ -178,10 +261,30 @@ app.post('/api/auth/setup', (req, res) => {
       return;
     }
     const admin = claimFirstAdmin({ email, name, password, passcode });
+    authSetupLimiter.reset(`setup:${ip}`);
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: admin.id,
+      adminEmail: admin.email,
+      adminName: admin.name,
+      action: 'admin_setup_claimed',
+      details: 'Administrador inicial configurado',
+      ipAddress: ip,
+    });
     const token = issueAdminToken(admin);
     res.json({ token, admin });
   } catch (err) {
+    authSetupLimiter.recordFailure(`setup:${ip}`);
     if (err instanceof SetupAuthorizationError) {
+      insertAuditLog({
+        id: crypto.randomUUID(),
+        adminId: 'anonymous',
+        adminEmail: String(req.body?.email || ''),
+        adminName: 'Desconhecido',
+        action: 'admin_setup_denied',
+        details: 'Código de autorização inicial inválido',
+        ipAddress: ip,
+      });
       res.status(403).json({ error: err.message });
       return;
     }
@@ -195,13 +298,301 @@ app.post('/api/auth/login', (req, res) => {
     res.status(400).json({ error: 'E-mail e senha são obrigatórios.' });
     return;
   }
-  const admin = authenticateAdminCredentials(email, password);
-  if (!admin) {
-    res.status(401).json({ error: 'Credenciais inválidas ou conta sem permissão de Administrador de TI.' });
+  const ip = getReqIp(req);
+  const rlKey = `${ip}:${email.trim().toLowerCase()}`;
+  const rl = authLoginLimiter.check(rlKey);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({
+      error: `Muitas tentativas de login falharam. Tente novamente em ${rl.retryAfterSec}s.`,
+    });
     return;
   }
+  const admin = authenticateAdminCredentials(email, password);
+  if (!admin) {
+    const failed = authLoginLimiter.recordFailure(rlKey);
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: 'anonymous',
+      adminEmail: email.trim().toLowerCase(),
+      adminName: 'Falha de login',
+      action: failed.blocked ? 'auth_login_locked' : 'auth_login_failed',
+      details: failed.blocked ? `Bloqueio temporário de ${failed.retryAfterSec}s` : 'Credenciais inválidas',
+      ipAddress: ip,
+    });
+    res.status(failed.blocked ? 429 : 401).json({
+      error: failed.blocked
+        ? `Conta temporariamente bloqueada por segurança (${failed.retryAfterSec}s).`
+        : 'Credenciais inválidas ou conta sem permissão de Administrador de TI.',
+    });
+    return;
+  }
+  authLoginLimiter.reset(rlKey);
+
+  // Check if admin has TOTP 2FA enabled
+  const totpRec = admin.id !== 'env-master-admin' ? getAdminTotpRecord(admin.id) : null;
+  if (totpRec?.enabled && totpRec.secret) {
+    const pendingToken = issuePending2faToken(admin.id, admin.email);
+    res.json({ requires2fa: true, pendingToken, email: admin.email });
+    return;
+  }
+
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: admin.id,
+    adminEmail: admin.email,
+    adminName: admin.name,
+    action: 'auth_login_ok',
+    details: 'Login efetuado sem 2FA',
+    ipAddress: ip,
+  });
   const token = issueAdminToken(admin);
-  res.json({ token, admin });
+  res.json({ token, admin, mustSetup2fa: isRequire2faAllEnabled() && !admin.totpEnabled && admin.id !== 'env-master-admin' });
+});
+
+app.post('/api/auth/2fa/verify', (req, res) => {
+  const { pendingToken, code } = req.body as { pendingToken?: string; code?: string };
+  if (!pendingToken || !code) {
+    res.status(400).json({ error: 'Token pendente e código de verificação são obrigatórios.' });
+    return;
+  }
+  const ip = getReqIp(req);
+  const pending = verifyPending2faToken(pendingToken);
+  if (!pending) {
+    res.status(401).json({ error: 'Desafio 2FA expirado ou inválido. Faça login novamente.' });
+    return;
+  }
+  const rlKey = `2fa:${ip}:${pending.adminId}`;
+  const rl = auth2faLimiter.check(rlKey);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({ error: `Muitas tentativas de 2FA. Aguarde ${rl.retryAfterSec}s.` });
+    return;
+  }
+  const admin = getAdminById(pending.adminId);
+  const totpRec = getAdminTotpRecord(pending.adminId);
+  if (!admin || !admin.active || !totpRec?.enabled || !totpRec.secret) {
+    res.status(401).json({ error: 'Conta ou configuração 2FA inválida.' });
+    return;
+  }
+
+  let verifiedMethod = '';
+  if (verifyTotpToken(totpRec.secret, code)) {
+    verifiedMethod = 'totp';
+  } else {
+    const recRes = consumeRecoveryCode(code, totpRec.recoveryHashesJson);
+    if (recRes.valid) {
+      verifiedMethod = 'recovery_code';
+      setAdminTotpConfig(admin.id, totpRec.secret, true, JSON.stringify(recRes.remainingHashes));
+    }
+  }
+
+  if (!verifiedMethod) {
+    const failed = auth2faLimiter.recordFailure(rlKey);
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: admin.id,
+      adminEmail: admin.email,
+      adminName: admin.name,
+      action: 'auth_2fa_failed',
+      details: failed.blocked ? `Bloqueio temporário ${failed.retryAfterSec}s` : 'Código TOTP/recuperação inválido',
+      ipAddress: ip,
+    });
+    res.status(failed.blocked ? 429 : 401).json({
+      error: failed.blocked
+        ? `Muitas tentativas de 2FA falharam. Aguarde ${failed.retryAfterSec}s.`
+        : 'Código 2FA ou código de recuperação inválido.',
+    });
+    return;
+  }
+
+  auth2faLimiter.reset(rlKey);
+  updateAdminLastLogin(admin.id);
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: admin.id,
+    adminEmail: admin.email,
+    adminName: admin.name,
+    action: verifiedMethod === 'recovery_code' ? 'auth_login_recovery_code' : 'auth_login_2fa_ok',
+    details: verifiedMethod === 'recovery_code' ? 'Login via código de recuperação de uso único' : 'Login confirmado com 2FA TOTP',
+    ipAddress: ip,
+  });
+  const token = issueAdminToken(admin);
+  res.json({ token, admin, usedRecoveryCode: verifiedMethod === 'recovery_code' });
+});
+
+app.post('/api/auth/logout', requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'auth_logout',
+      details: 'Logout realizado pelo administrador',
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/2fa/setup', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  if (!req.admin || req.admin.id === 'env-master-admin') {
+    res.status(400).json({ error: 'Conta master de ambiente não suporta enroll 2FA local.' });
+    return;
+  }
+  const secret = generateTotpSecret();
+  setAdminTotpConfig(req.admin.id, secret, false, '[]');
+  const otpauthUri = buildOtpAuthUri(secret, req.admin.email, 'vDesk');
+  const qrDataUrl = await generateQrDataUrl(otpauthUri);
+  res.json({ secret, otpauthUri, qrDataUrl });
+});
+
+app.post('/api/auth/2fa/enable', requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (!req.admin || req.admin.id === 'env-master-admin') {
+    res.status(400).json({ error: 'Conta inválida para 2FA.' });
+    return;
+  }
+  const { code } = req.body as { code?: string };
+  const rec = getAdminTotpRecord(req.admin.id);
+  if (!rec?.secret) {
+    res.status(400).json({ error: 'Inicie a configuração do 2FA antes de ativar.' });
+    return;
+  }
+  if (!verifyTotpToken(rec.secret, String(code || ''))) {
+    res.status(400).json({ error: 'Código de 6 dígitos inválido. Verifique o relógio do celular.' });
+    return;
+  }
+  const { plainCodes, hashes } = generateRecoveryCodes(8);
+  setAdminTotpConfig(req.admin.id, rec.secret, true, JSON.stringify(hashes));
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: req.admin.id,
+    adminEmail: req.admin.email,
+    adminName: req.admin.name,
+    action: 'admin_2fa_enabled',
+    details: '2FA TOTP ativado com 8 códigos de recuperação',
+    ipAddress: getReqIp(req),
+  });
+  res.json({ ok: true, recoveryCodes: plainCodes });
+});
+
+app.post('/api/auth/2fa/disable', requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (!req.admin || req.admin.id === 'env-master-admin') {
+    res.status(400).json({ error: 'Conta inválida para 2FA.' });
+    return;
+  }
+  if (isRequire2faAllEnabled()) {
+    res.status(400).json({ error: 'A política global exige 2FA ativo para todos os administradores.' });
+    return;
+  }
+  const { code } = req.body as { code?: string };
+  const rec = getAdminTotpRecord(req.admin.id);
+  if (!rec?.enabled || !rec.secret || !verifyTotpToken(rec.secret, String(code || ''))) {
+    res.status(400).json({ error: 'Informe um código TOTP válido para desativar o 2FA.' });
+    return;
+  }
+  resetAdminTotp(req.admin.id);
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: req.admin.id,
+    adminEmail: req.admin.email,
+    adminName: req.admin.name,
+    action: 'admin_2fa_disabled',
+    details: '2FA TOTP desativado pelo próprio administrador',
+    ipAddress: getReqIp(req),
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admins/:id/reset-2fa', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  if (!req.admin) {
+    res.status(401).json({ error: 'Não autenticado.' });
+    return;
+  }
+  if (req.admin.id === id) {
+    res.status(400).json({ error: 'Outro administrador precisa resetar seu 2FA ou use VDESK_RESET_2FA_EMAIL no servidor.' });
+    return;
+  }
+  const target = getAdminById(id);
+  if (!target) {
+    res.status(404).json({ error: 'Administrador não encontrado.' });
+    return;
+  }
+  resetAdminTotp(id);
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: req.admin.id,
+    adminEmail: req.admin.email,
+    adminName: req.admin.name,
+    action: 'admin_2fa_reset',
+    details: `2FA resetado para ${target.email}`,
+    ipAddress: getReqIp(req),
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/settings/security', requireAdmin, (_req, res) => {
+  res.json({
+    require2faAll: isRequire2faAllEnabled(),
+    auditRetentionDays: getAuditRetentionDays(),
+  });
+});
+
+app.put('/api/settings/security', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as { require2faAll?: boolean; auditRetentionDays?: number };
+  const require2faAll =
+    typeof body.require2faAll === 'boolean' ? setRequire2faAllEnabled(body.require2faAll) : isRequire2faAllEnabled();
+  const auditRetentionDays =
+    body.auditRetentionDays !== undefined ? setAuditRetentionDays(body.auditRetentionDays) : getAuditRetentionDays();
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'security_settings_updated',
+      details: `require2faAll=${require2faAll}; auditRetentionDays=${auditRetentionDays}`,
+      ipAddress: getReqIp(req),
+    });
+  }
+  runAuditPruning();
+  res.json({ require2faAll, auditRetentionDays });
+});
+
+app.get('/api/audit-logs', requireAdmin, (req, res) => {
+  const logs = queryAuditLogs({
+    from: typeof req.query.from === 'string' && req.query.from ? req.query.from : undefined,
+    to: typeof req.query.to === 'string' && req.query.to ? req.query.to : undefined,
+    adminId: typeof req.query.adminId === 'string' && req.query.adminId ? req.query.adminId : undefined,
+    machineId: typeof req.query.machineId === 'string' && req.query.machineId ? req.query.machineId : undefined,
+    action: typeof req.query.action === 'string' && req.query.action ? req.query.action : undefined,
+    limit: req.query.limit ? Number(req.query.limit) : 300,
+  });
+  res.json({ logs });
+});
+
+app.get('/api/audit-logs/export', requireAdmin, (req, res) => {
+  const logs = queryAuditLogs({
+    from: typeof req.query.from === 'string' && req.query.from ? req.query.from : undefined,
+    to: typeof req.query.to === 'string' && req.query.to ? req.query.to : undefined,
+    adminId: typeof req.query.adminId === 'string' && req.query.adminId ? req.query.adminId : undefined,
+    machineId: typeof req.query.machineId === 'string' && req.query.machineId ? req.query.machineId : undefined,
+    action: typeof req.query.action === 'string' && req.query.action ? req.query.action : undefined,
+    limit: 5000,
+  });
+  const header = ['data_utc', 'acao', 'admin_nome', 'admin_email', 'estacao_id', 'estacao_nome', 'ip', 'detalhes']
+    .map(escapeCsvCell)
+    .join(',');
+  const lines = logs.map((l) =>
+    [l.createdAt, l.action, l.adminName, l.adminEmail, l.machineId || '', l.machineHostname || '', l.ipAddress, l.details]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="vdesk-auditoria.csv"');
+  res.send(`\uFEFF${[header, ...lines].join('\r\n')}`);
 });
 
 // Protected IT Admin Routes (strictly role === 'admin')
@@ -235,6 +626,19 @@ app.patch('/api/machines/:id', requireAdmin, (req: AuthenticatedRequest, res) =>
     res.status(404).json({ error: 'Estação não encontrada.' });
     return;
   }
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'machine_updated',
+      machineId: updated.id,
+      machineHostname: updated.hostname,
+      details: `alias=${updated.alias}; grupo=${updated.groupName}; consent=${updated.requireConsent}`,
+      ipAddress: getReqIp(req),
+    });
+  }
   broadcastMachinesSnapshot();
   res.json({ machine: updated });
 });
@@ -246,11 +650,379 @@ app.delete('/api/machines/:id', requireAdmin, (req: AuthenticatedRequest, res) =
     res.status(404).json({ error: 'Estação não encontrada.' });
     return;
   }
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'machine_deleted',
+      machineId: id,
+      machineHostname: id,
+      details: 'Estação removida do inventário',
+      ipAddress: getReqIp(req),
+    });
+  }
   broadcastMachinesSnapshot();
   res.json({ ok: true });
 });
 
-app.post('/api/groups', requireAdmin, (req, res) => {
+// Phase 6: Wake-on-LAN & Fleet Alerts
+app.post('/api/machines/:id/wol', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const target = getEnrichedMachines().find((m) => m.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'Estação não encontrada.' });
+    return;
+  }
+  const result = await sendWolViaPeerOrServer(target);
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: result.ok ? 'wol_sent' : 'wol_failed',
+      machineId: target.id,
+      machineHostname: target.hostname,
+      details: result.message,
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.status(result.ok ? 200 : 422).json(result);
+});
+
+app.get('/api/alerts', requireAdmin, (_req, res) => {
+  const alerts = evaluateFleetAlerts(getEnrichedMachines(), getLatestAgentVersion());
+  res.json({ alerts, rules: getAlertRules() });
+});
+
+app.get('/api/settings/alerts', requireAdmin, (_req, res) => {
+  res.json({ rules: getAlertRules() });
+});
+
+app.put('/api/settings/alerts', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const rules = setAlertRules(req.body || {});
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'alert_rules_updated',
+      details: `offline=${rules.offlineMinutes}m; disk=${rules.diskPctThreshold}%; outdated=${rules.alertOutdated}; backup=${rules.alertOnBackup}`,
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.json({ rules });
+});
+
+const alertEvalTimer = setInterval(() => {
+  try {
+    evaluateFleetAlerts(getEnrichedMachines(), getLatestAgentVersion());
+  } catch {
+    // ignore
+  }
+}, 60_000);
+alertEvalTimer.unref?.();
+
+// Phase 7: One-Click Remediation Playbooks
+app.get('/api/playbooks', requireAdmin, (_req, res) => {
+  res.json({ playbooks: listPlaybooks() });
+});
+
+app.post('/api/playbooks', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as {
+    name?: string;
+    description?: string;
+    script?: string;
+    requiresElevation?: boolean;
+    disruptive?: boolean;
+    destructive?: boolean;
+    timeoutSec?: number;
+  };
+  const name = String(body.name || '').trim();
+  const script = String(body.script || '').trim();
+  if (!name || name.length > 100) {
+    res.status(400).json({ error: 'Informe um nome válido para o playbook (máx. 100 caracteres).' });
+    return;
+  }
+  if (!script || script.length > 12000) {
+    res.status(400).json({ error: 'Informe o script PowerShell (máx. 12.000 caracteres).' });
+    return;
+  }
+  const playbook = createCustomPlaybook({
+    name,
+    description: body.description,
+    script,
+    requiresElevation: Boolean(body.requiresElevation),
+    disruptive: Boolean(body.disruptive),
+    destructive: Boolean(body.destructive),
+    timeoutSec: body.timeoutSec,
+    createdBy: req.admin?.email || 'admin',
+  });
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'playbook_created',
+      details: `Playbook customizado criado: ${playbook.name} (${playbook.id})`,
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.status(201).json({ playbook });
+});
+
+app.delete('/api/playbooks/:id', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = String(req.params.id || '');
+  if (id.startsWith('builtin-')) {
+    res.status(400).json({ error: 'Playbooks nativos do sistema não podem ser removidos.' });
+    return;
+  }
+  const deleted = deleteCustomPlaybook(id);
+  if (!deleted) {
+    res.status(404).json({ error: 'Playbook não encontrado.' });
+    return;
+  }
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'playbook_deleted',
+      details: `Playbook customizado removido: ${id}`,
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/playbooks/run', requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (!req.admin) {
+    res.status(401).json({ error: 'Não autenticado.' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    playbookId?: string;
+    machineIds?: string[];
+    groupName?: string;
+    params?: Record<string, string | number>;
+    scheduledFor?: string | null;
+  };
+  const playbook = getPlaybookById(String(body.playbookId || ''));
+  if (!playbook) {
+    res.status(404).json({ error: 'Playbook não encontrado.' });
+    return;
+  }
+
+  const resolved = resolvePlaybookScript(playbook, body.params || {});
+  if (resolved.error) {
+    res.status(400).json({ error: resolved.error });
+    return;
+  }
+
+  const allMachines = getEnrichedMachines();
+  let targetMachines = [] as typeof allMachines;
+  if (Array.isArray(body.machineIds) && body.machineIds.length > 0) {
+    const idSet = new Set(body.machineIds.map(String));
+    targetMachines = allMachines.filter((m) => idSet.has(m.id));
+  } else if (typeof body.groupName === 'string' && body.groupName.trim()) {
+    const grp = body.groupName.trim();
+    targetMachines = allMachines.filter((m) => m.groupName === grp);
+  }
+
+  if (targetMachines.length === 0) {
+    res.status(400).json({ error: 'Selecione ao menos uma estação ou grupo válido.' });
+    return;
+  }
+
+  let scheduledFor: string | null = null;
+  if (body.scheduledFor) {
+    const ts = Date.parse(String(body.scheduledFor));
+    if (!Number.isFinite(ts)) {
+      res.status(400).json({ error: 'Data/hora de agendamento inválida.' });
+      return;
+    }
+    scheduledFor = new Date(ts).toISOString();
+  }
+
+  const run = createPlaybookRun({
+    playbook,
+    resolvedScript: resolved.script,
+    adminId: req.admin.id,
+    adminEmail: req.admin.email,
+    adminName: req.admin.name,
+    targets: targetMachines.map((m) => ({ id: m.id, hostname: m.hostname })),
+    scheduledFor,
+  });
+
+  if (run.status === 'running') {
+    dispatchPlaybookRun(run.id);
+  }
+
+  insertAuditLog({
+    id: crypto.randomUUID(),
+    adminId: req.admin.id,
+    adminEmail: req.admin.email,
+    adminName: req.admin.name,
+    action: run.status === 'scheduled' ? 'playbook_run_scheduled' : 'playbook_run_started',
+    details: `${playbook.name} -> ${targetMachines.length} estação(ões)${scheduledFor ? ` agendado para ${scheduledFor}` : ''}`,
+    ipAddress: getReqIp(req),
+  });
+
+  res.status(201).json({ run: getPlaybookRun(run.id) || run });
+});
+
+app.get('/api/playbooks/runs', requireAdmin, (_req, res) => {
+  res.json({ runs: listPlaybookRuns(40) });
+});
+
+app.post('/api/playbooks/runs/:runId/cancel', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const runId = String(req.params.runId || '');
+  const existing = getPlaybookRun(runId);
+  if (!existing) {
+    res.status(404).json({ error: 'Execução não encontrada.' });
+    return;
+  }
+  clearPlaybookRunTimers(runId);
+  const updated = cancelPlaybookRun(runId);
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'playbook_run_cancelled',
+      details: `Execução cancelada: ${existing.playbookName} (${runId})`,
+      ipAddress: getReqIp(req),
+    });
+  }
+  res.json({ run: updated });
+});
+
+const playbookScheduleTimer = setInterval(() => {
+  try {
+    const dueIds = getDueScheduledPlaybookRunIds();
+    for (const runId of dueIds) {
+      dispatchPlaybookRun(runId);
+    }
+  } catch {
+    // ignore
+  }
+}, 30_000);
+playbookScheduleTimer.unref?.();
+
+// Phase 3: Secure Agent Auto-Update Routes
+app.get('/api/agent/update-manifest', requireAdmin, async (_req, res) => {
+  try {
+    const manifest = await getAgentUpdateManifest();
+    const machines = getEnrichedMachines();
+    const outdatedCount = machines.filter((m) => isAgentOutdated(m.agentVersion)).length;
+    res.json({ ...manifest, outdatedCount });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao gerar manifesto de atualização.' });
+  }
+});
+
+app.put('/api/agent/update-window', requireAdmin, (req, res) => {
+  const body = (req.body || {}) as { enabled?: boolean; startHour?: number; endHour?: number };
+  const saved = setUpdateWindowConfig({
+    enabled: Boolean(body.enabled),
+    startHour: Number(body.startHour ?? 2),
+    endHour: Number(body.endHour ?? 5),
+  });
+  res.json({ window: saved });
+});
+
+app.get('/api/settings/failover', requireAdmin, (_req, res) => {
+  res.json({ failover: getFailoverConfig() });
+});
+
+app.put('/api/settings/failover', requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as {
+    backupServerUrls?: string[];
+    failoverDelayMs?: number;
+    primaryDwellMs?: number;
+  };
+  const { config, invalidUrls } = setFailoverConfig(body);
+  if (invalidUrls.length > 0) {
+    res.status(400).json({
+      error: `URL(s) de servidor reserva inválida(s): ${invalidUrls.join(', ')}. Use ws:// ou wss://.`,
+    });
+    return;
+  }
+  broadcastFailoverConfig(config);
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'failover_config_updated',
+      machineId: null,
+      machineHostname: null,
+      details: `${config.backupServerUrls.length} servidor(es) reserva; troca=${Math.round(config.failoverDelayMs / 1000)}s; retorno=${Math.round(config.primaryDwellMs / 1000)}s`,
+      ipAddress: String(req.ip || req.socket.remoteAddress || ''),
+    });
+  }
+  res.json({ failover: config });
+});
+
+app.get('/api/agent/update-bundle', async (req, res) => {
+  const authHeader = String(req.headers.authorization || '');
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const validUpdateToken = verifyAgentUpdateToken(token);
+  const validAdmin = validUpdateToken ? null : verifyAdminToken(token);
+  if (!validUpdateToken && !validAdmin) {
+    res.status(401).json({ error: 'Token de atualização inválido ou expirado.' });
+    return;
+  }
+  try {
+    const info = await getSignedAgentBundle();
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('X-vDesk-Version', info.version);
+    res.setHeader('X-vDesk-SHA256', info.sha256);
+    res.setHeader('X-vDesk-Signature', info.signature);
+    res.send(info.bundleBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao gerar pacote do agente.' });
+  }
+});
+
+app.post('/api/agent/update-trigger', requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as {
+    machineIds?: string[];
+    groupName?: string;
+    forceOutsideWindow?: boolean;
+  };
+  const all = getEnrichedMachines();
+  let targets: string[] = [];
+  if (Array.isArray(body.machineIds) && body.machineIds.length > 0) {
+    targets = body.machineIds.map(String);
+  } else if (typeof body.groupName === 'string' && body.groupName.trim()) {
+    targets = all
+      .filter((m) => m.groupName === body.groupName!.trim() && isAgentOutdated(m.agentVersion))
+      .map((m) => m.id);
+  } else {
+    targets = all.filter((m) => isAgentOutdated(m.agentVersion)).map((m) => m.id);
+  }
+
+  const results: Array<{ machineId: string; status: string }> = [];
+  for (const id of targets) {
+    const r = await dispatchAgentUpdate(id, {
+      forceOutsideWindow: Boolean(body.forceOutsideWindow),
+      admin: req.admin,
+      ipAddress: req.ip || '',
+    });
+    results.push({ machineId: id, status: r.status });
+  }
+  res.json({ latestVersion: getLatestAgentVersion(), results });
+});
+
+app.post('/api/groups', requireAdmin, (req: AuthenticatedRequest, res) => {
   const { name, description } = req.body as { name?: string; description?: string };
   if (!name || !name.trim()) {
     res.status(400).json({ error: 'Nome do grupo é obrigatório.' });
@@ -258,6 +1030,17 @@ app.post('/api/groups', requireAdmin, (req, res) => {
   }
   try {
     const group = createGroup(`grp-${crypto.randomUUID().slice(0, 8)}`, name, description || '');
+    if (req.admin) {
+      insertAuditLog({
+        id: crypto.randomUUID(),
+        adminId: req.admin.id,
+        adminEmail: req.admin.email,
+        adminName: req.admin.name,
+        action: 'group_created',
+        details: `Grupo criado: ${group.name}`,
+        ipAddress: getReqIp(req),
+      });
+    }
     res.json({ group });
   } catch {
     res.status(409).json({ error: 'Já existe um grupo com esse nome.' });
@@ -286,6 +1069,17 @@ app.post('/api/admins', requireAdmin, (req: AuthenticatedRequest, res) => {
     passwordHash: hash,
     passwordSalt: salt,
   });
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: 'admin_created',
+      details: `Administrador criado: ${created.email}`,
+      ipAddress: getReqIp(req),
+    });
+  }
   res.json({ admin: created });
 });
 
@@ -300,6 +1094,17 @@ app.patch('/api/admins/:id/status', requireAdmin, (req: AuthenticatedRequest, re
   if (!updated) {
     res.status(404).json({ error: 'Administrador não encontrado.' });
     return;
+  }
+  if (req.admin) {
+    insertAuditLog({
+      id: crypto.randomUUID(),
+      adminId: req.admin.id,
+      adminEmail: req.admin.email,
+      adminName: req.admin.name,
+      action: updated.active ? 'admin_activated' : 'admin_deactivated',
+      details: `Conta ${updated.email} -> ${updated.active ? 'ativa' : 'desativada'}`,
+      ipAddress: getReqIp(req),
+    });
   }
   res.json({ admin: updated });
 });

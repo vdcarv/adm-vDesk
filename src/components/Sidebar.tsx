@@ -6,11 +6,13 @@ import {
   Users,
   Download,
   LogOut,
+  FileText,
+  Zap,
 } from 'lucide-react';
 import type { AdminUser } from '../../shared/protocol.ts';
 import { VDeskHorizontalLogo } from './VDeskLogo.tsx';
 
-export type NavSection = 'inventory' | 'grid' | 'network' | 'team' | 'download';
+export type NavSection = 'inventory' | 'grid' | 'network' | 'playbooks' | 'team' | 'audit' | 'download';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -26,7 +28,9 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentTyp
   { id: 'grid', label: 'Grade ao Vivo', icon: LayoutGrid },
   { id: 'inventory', label: 'Estações', icon: Monitor },
   { id: 'network', label: 'PCs na Rede', icon: Network },
+  { id: 'playbooks', label: 'Playbooks', icon: Zap },
   { id: 'team', label: 'Equipe de TI', icon: Users },
+  { id: 'audit', label: 'Auditoria', icon: FileText },
   { id: 'download', label: 'Baixar vDesk', icon: Download },
 ];
 

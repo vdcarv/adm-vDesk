@@ -10,6 +10,38 @@ export interface MonitorInfo {
   primary: boolean;
 }
 
+export type CaptureEngine = 'dxgi' | 'gdi' | 'ps1' | 'native';
+
+export interface SessionStreamStats {
+  machineId: string;
+  captureEngine: CaptureEngine;
+  avgCapMs: number;
+  maxCapMs: number;
+  rawCapMs?: number;
+  fps: number;
+  rttMs: number;
+  quality: QualityPreset;
+  direct: boolean;
+  fallbackReason?: string | null;
+  cursorHidden?: boolean;
+}
+
+export type AgentUpdateStatus = 'idle' | 'pending' | 'downloading' | 'applying' | 'ok' | 'rollback' | 'failed';
+
+export interface AgentUpdateWindowConfig {
+  enabled: boolean;
+  startHour: number; // 0-23 local server hour
+  endHour: number;   // 0-23 local server hour
+}
+
+export type ServerRole = 'primary' | 'backup';
+
+export interface FailoverConfig {
+  backupServerUrls: string[];
+  failoverDelayMs: number;
+  primaryDwellMs: number;
+}
+
 export interface MachineRecord {
   id: string;
   accessCode: string;
@@ -30,6 +62,90 @@ export interface MachineRecord {
   activeAdminName?: string | null;
   thumbnailDataUrl?: string | null;
   thumbnailUpdatedAt?: string | null;
+  captureEngine?: CaptureEngine;
+  captureMs?: number | null;
+  captureFallbackReason?: string | null;
+  updateStatus?: AgentUpdateStatus;
+  updateTargetVersion?: string | null;
+  updateMessage?: string | null;
+  updateUpdatedAt?: string | null;
+  serverRole?: ServerRole;
+  connectedServerUrl?: string | null;
+  macAddress?: string | null;
+  freeDiskGb?: number | null;
+  totalDiskGb?: number | null;
+  diskUsedPct?: number | null;
+  uptimeSec?: number | null;
+}
+
+export interface AlertRuleConfig {
+  offlineMinutes: number;
+  businessHourStart: number;
+  businessHourEnd: number;
+  diskPctThreshold: number;
+  alertOutdated: boolean;
+  alertUpdateFail: boolean;
+  alertOnBackup: boolean;
+}
+
+export interface AlertRecord {
+  id: string;
+  machineId: string;
+  machineHostname: string;
+  kind: 'offline' | 'disk_low' | 'outdated' | 'update_failed' | 'on_backup';
+  severity: 'warn' | 'critical';
+  message: string;
+  resolved: boolean;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface PlaybookParamDef {
+  key: string;
+  label: string;
+  type: 'text' | 'number';
+  placeholder?: string;
+  defaultValue?: string;
+  required?: boolean;
+}
+
+export interface PlaybookDefinition {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  requiresElevation: boolean;
+  disruptive: boolean;
+  destructive: boolean;
+  timeoutSec: number;
+  params: PlaybookParamDef[];
+  script: string;
+  createdAt: string;
+}
+
+export type PlaybookResultStatus = 'pending' | 'running' | 'ok' | 'error' | 'timeout' | 'cancelled' | 'offline';
+
+export interface PlaybookRunResult {
+  machineId: string;
+  machineHostname: string;
+  status: PlaybookResultStatus;
+  outputSummary: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface PlaybookRunRecord {
+  id: string;
+  playbookId: string;
+  playbookName: string;
+  adminEmail: string;
+  adminName: string;
+  status: 'scheduled' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  cancelled: boolean;
+  scheduledFor: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  results: PlaybookRunResult[];
 }
 
 export interface GroupRecord {
@@ -47,6 +163,16 @@ export interface AdminUser {
   active: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  totpEnabled?: boolean;
+}
+
+export interface AuditLogFilter {
+  from?: string;
+  to?: string;
+  adminId?: string;
+  machineId?: string;
+  action?: string;
+  limit?: number;
 }
 
 export interface EnrollmentKeyRecord {

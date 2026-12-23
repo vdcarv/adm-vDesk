@@ -2,6 +2,8 @@ import { type ChildProcess, exec, execFile, execFileSync, spawn } from 'child_pr
 import crypto from 'crypto';
 import dgram from 'dgram';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import os from 'os';
 import path from 'path';
@@ -18,13 +20,16 @@ import type {
 
 interface AgentConfig {
   serverUrl?: string;
+  backupServerUrls?: string[];
+  failoverDelayMs?: number;
+  primaryDwellMs?: number;
   enrollmentKey?: string;
   machineId?: string;
   groupName?: string;
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.9.0';
+const AGENT_VERSION = '2.5.0';
 const AGENT_PROTOCOL_VERSION = 2;
 const BEACON_PORT = 41234;
 const DIRECT_LAN_PORT = 19876;
@@ -109,8 +114,14 @@ function loadConfig(): AgentConfig {
       fileCfg = {};
     }
   }
+  const envBackups = process.env.VDESK_BACKUP_SERVER_URLS
+    ? process.env.VDESK_BACKUP_SERVER_URLS.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean)
+    : undefined;
   return {
     serverUrl: process.env.VDESK_SERVER_URL || fileCfg.serverUrl,
+    backupServerUrls: envBackups ?? (Array.isArray(fileCfg.backupServerUrls) ? fileCfg.backupServerUrls : []),
+    failoverDelayMs: fileCfg.failoverDelayMs,
+    primaryDwellMs: fileCfg.primaryDwellMs,
     enrollmentKey: process.env.VDESK_ENROLLMENT_KEY || fileCfg.enrollmentKey || '',
     machineId: process.env.VDESK_MACHINE_ID || fileCfg.machineId,
     groupName: process.env.VDESK_GROUP || fileCfg.groupName || 'Matriz — Administrativo',
@@ -254,6 +265,87 @@ function getLocalIps(): string[] {
 function getLocalIp(): string {
   const ips = getLocalIps();
   return ips[0] || '127.0.0.1';
+}
+
+function getPrimaryMacAddress(): string | null {
+  const primaryIp = getLocalIp();
+  const nets = os.networkInterfaces();
+  let fallback: string | null = null;
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue;
+    for (const iface of entries) {
+      if (iface.internal || !iface.mac || iface.mac === '00:00:00:00:00:00') continue;
+      if (iface.address === primaryIp) return iface.mac.toUpperCase();
+      if (!fallback && iface.family === 'IPv4') fallback = iface.mac.toUpperCase();
+    }
+  }
+  return fallback;
+}
+
+let cachedDiskStats: { ts: number; freeDiskGb: number; totalDiskGb: number; diskUsedPct: number } | null = null;
+function getCachedDiskStats(): { freeDiskGb: number; totalDiskGb: number; diskUsedPct: number } | null {
+  if (cachedDiskStats && Date.now() - cachedDiskStats.ts < 5 * 60_000) {
+    return {
+      freeDiskGb: cachedDiskStats.freeDiskGb,
+      totalDiskGb: cachedDiskStats.totalDiskGb,
+      diskUsedPct: cachedDiskStats.diskUsedPct,
+    };
+  }
+  try {
+    const statFsFn = (fs as unknown as { statfsSync?: (p: string) => { bsize: number; blocks: number; bavail: number } }).statfsSync;
+    if (typeof statFsFn !== 'function') return null;
+    const driveRoot = process.platform === 'win32' ? (process.env.SystemDrive || 'C:') + '\\' : '/';
+    const s = statFsFn(driveRoot);
+    if (!s || !s.blocks || !s.bsize) return null;
+    const totalBytes = s.blocks * s.bsize;
+    const freeBytes = s.bavail * s.bsize;
+    const usedPct = Math.max(0, Math.min(100, ((totalBytes - freeBytes) / totalBytes) * 100));
+    cachedDiskStats = {
+      ts: Date.now(),
+      freeDiskGb: Number((freeBytes / 1024 ** 3).toFixed(2)),
+      totalDiskGb: Number((totalBytes / 1024 ** 3).toFixed(2)),
+      diskUsedPct: Number(usedPct.toFixed(1)),
+    };
+    return {
+      freeDiskGb: cachedDiskStats.freeDiskGb,
+      totalDiskGb: cachedDiskStats.totalDiskGb,
+      diskUsedPct: cachedDiskStats.diskUsedPct,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sendWolMagicPacketLocal(mac: string, targetBroadcast?: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const hex = String(mac || '').replace(/[^a-fA-F0-9]/g, '');
+    if (hex.length !== 12) {
+      resolve(false);
+      return;
+    }
+    const macBytes = Buffer.from(hex, 'hex');
+    const pkt = Buffer.alloc(6 + 16 * 6);
+    pkt.fill(0xff, 0, 6);
+    for (let i = 0; i < 16; i++) macBytes.copy(pkt, 6 + i * 6);
+    const sock = dgram.createSocket('udp4');
+    sock.on('error', () => {
+      try { sock.close(); } catch { /* ignore */ }
+      resolve(false);
+    });
+    sock.bind(0, () => {
+      try {
+        sock.setBroadcast(true);
+        const dest = targetBroadcast || '255.255.255.255';
+        sock.send(pkt, 9, dest, (err) => {
+          try { sock.close(); } catch { /* ignore */ }
+          resolve(!err);
+        });
+      } catch {
+        try { sock.close(); } catch { /* ignore */ }
+        resolve(false);
+      }
+    });
+  });
 }
 
 function ensureDirectFirewallRule(port: number): void {
@@ -452,6 +544,1132 @@ internal static class CaptureHelper
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
 
+    [DllImport("d3d11.dll")]
+    private static extern int D3D11CreateDevice(
+        IntPtr pAdapter,
+        int driverType,
+        IntPtr software,
+        uint flags,
+        int[] pFeatureLevels,
+        uint featureLevels,
+        uint sdkVersion,
+        out IntPtr ppDevice,
+        out int pFeatureLevel,
+        out IntPtr ppImmediateContext
+    );
+
+    [DllImport("dxgi.dll")]
+    private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumAdapters1Fn(IntPtr self, uint adapterIndex, out IntPtr ppAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumOutputsFn(IntPtr self, uint outputIndex, out IntPtr ppOutput);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int OutputGetDescFn(IntPtr self, out DXGI_OUTPUT_DESC pDesc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DuplicateOutputFn(IntPtr self, IntPtr pDevice, out IntPtr ppOutputDuplication);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateTexture2DFn(IntPtr self, ref D3D11_TEXTURE2D_DESC pDesc, IntPtr pInitialData, out IntPtr ppTexture2D);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void TexGetDescFn(IntPtr self, out D3D11_TEXTURE2D_DESC pDesc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void DuplGetDescFn(IntPtr self, out DXGI_OUTDUPL_DESC pDesc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AcquireNextFrameFn(IntPtr self, uint timeoutInMs, out DXGI_OUTDUPL_FRAME_INFO pFrameInfo, out IntPtr ppDesktopResource);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetFrameDirtyRectsFn(IntPtr self, uint dirtyRectsBufferSize, IntPtr pDirtyRectsBuffer, out uint pDirtyRectsBufferSizeRequired);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetFrameMoveRectsFn(IntPtr self, uint moveRectsBufferSize, IntPtr pMoveRectsBuffer, out uint pMoveRectsBufferSizeRequired);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ReleaseFrameFn(IntPtr self);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CtxMapFn(IntPtr self, IntPtr pResource, uint subresource, int mapType, uint mapFlags, out D3D11_MAPPED_SUBRESOURCE pMappedResource);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CtxUnmapFn(IntPtr self, IntPtr pResource, uint subresource);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CtxCopySubresourceRegionFn(IntPtr self, IntPtr pDstResource, uint dstSubresource, uint dstX, uint dstY, uint dstZ, IntPtr pSrcResource, uint srcSubresource, ref D3D11_BOX pSrcBox);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CtxCopyResourceFn(IntPtr self, IntPtr pDstResource, IntPtr pSrcResource);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DXGI_OUTPUT_DESC
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+        public RECT DesktopCoordinates;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool AttachedToDesktop;
+        public int Rotation;
+        public IntPtr Monitor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_MODE_DESC
+    {
+        public uint Width;
+        public uint Height;
+        public uint RefreshRateNumerator;
+        public uint RefreshRateDenominator;
+        public int Format;
+        public int ScanlineOrdering;
+        public int Scaling;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_OUTDUPL_DESC
+    {
+        public DXGI_MODE_DESC ModeDesc;
+        public int Rotation;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool DesktopImageInSystemMemory;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_OUTDUPL_POINTER_POSITION
+    {
+        public POINT Position;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool Visible;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DXGI_OUTDUPL_FRAME_INFO
+    {
+        public long LastPresentTime;
+        public long LastMouseUpdateTime;
+        public uint AccumulatedFrames;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool RectsCoalesced;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool ProtectedContentMaskedOut;
+        public DXGI_OUTDUPL_POINTER_POSITION PointerPosition;
+        public uint TotalMetadataBufferSize;
+        public uint PointerShapeBufferSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_TEXTURE2D_DESC
+    {
+        public uint Width;
+        public uint Height;
+        public uint MipLevels;
+        public uint ArraySize;
+        public int Format;
+        public uint SampleCount;
+        public uint SampleQuality;
+        public int Usage;
+        public uint BindFlags;
+        public uint CPUAccessFlags;
+        public uint MiscFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_MAPPED_SUBRESOURCE
+    {
+        public IntPtr pData;
+        public uint RowPitch;
+        public uint DepthPitch;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct D3D11_BOX
+    {
+        public uint Left;
+        public uint Top;
+        public uint Front;
+        public uint Right;
+        public uint Bottom;
+        public uint Back;
+    }
+
+    private const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
+    private const int DXGI_ERROR_INVALID_CALL = unchecked((int)0x887A0001);
+    private const int DXGI_ERROR_UNSUPPORTED = unchecked((int)0x887A0004);
+    private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
+    private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
+    private const int DXGI_ERROR_SESSION_DISCONNECTED = unchecked((int)0x887A0028);
+    private const int DXGI_ERROR_ACCESS_DENIED = unchecked((int)0x887A002B);
+    private const int E_ACCESSDENIED = unchecked((int)0x80070005);
+    private static readonly Guid IID_IDXGIFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+    private static readonly Guid IID_IDXGIOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
+    private static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+
+    private static IntPtr Vtbl(IntPtr obj, int slot)
+    {
+        IntPtr vt = Marshal.ReadIntPtr(obj);
+        return Marshal.ReadIntPtr(vt, slot * IntPtr.Size);
+    }
+
+    private static void SafeRelease(ref IntPtr ptr)
+    {
+        if (ptr != IntPtr.Zero)
+        {
+            if (showCursor)
+            try { Marshal.Release(ptr); } catch { }
+            ptr = IntPtr.Zero;
+        }
+    }
+
+    private sealed class DxgiDuplicator : IDisposable
+    {
+        private IntPtr device = IntPtr.Zero;
+        private IntPtr context = IntPtr.Zero;
+        private IntPtr duplication = IntPtr.Zero;
+        private IntPtr stagingTex = IntPtr.Zero;
+
+        private AcquireNextFrameFn acquireFn = null;
+        private GetFrameDirtyRectsFn dirtyRectsFn = null;
+        private GetFrameMoveRectsFn moveRectsFn = null;
+        private ReleaseFrameFn releaseFn = null;
+        private CtxMapFn mapFn = null;
+        private CtxUnmapFn unmapFn = null;
+        private CtxCopySubresourceRegionFn copyRegionFn = null;
+        private CtxCopyResourceFn copyResFn = null;
+
+        private int initMonX = 0;
+        private int initMonY = 0;
+        private int srcW = 0;
+        private int srcH = 0;
+        private int stagingW = 0;
+        private int stagingH = 0;
+        private bool hasFrame = false;
+
+        private int[] cleanPixels = null;
+        private int[] xMap = null;
+        private int[] yMap = null;
+        private int mapSrcW = 0;
+        private int mapSrcH = 0;
+        private int mapDstW = 0;
+        private int mapDstH = 0;
+
+        private byte[] metaBuf = new byte[16384];
+        private List<RECT> rawRects = new List<RECT>(24);
+        private int lastCursorX = -9999;
+        private int lastCursorY = -9999;
+        private IntPtr lastCursorHandle = IntPtr.Zero;
+        private bool lastCursorVisible = false;
+        private int lastDrawnCursorX = -9999;
+        private int lastDrawnCursorY = -9999;
+        private int cachedHotX = 0;
+        private int cachedHotY = 0;
+        private IntPtr cachedCursorHandle = IntPtr.Zero;
+
+        public bool Initialized { get { return duplication != IntPtr.Zero && stagingTex != IntPtr.Zero; } }
+        public int SourceWidth { get { return srcW; } }
+        public int SourceHeight { get { return srcH; } }
+
+        public bool MatchesMonitor(int sx, int sy, int w, int h)
+        {
+            return Initialized && initMonX == sx && initMonY == sy && srcW == w && srcH == h;
+        }
+
+        public bool Init(int sx, int sy, int w, int h, out string reason)
+        {
+            Dispose();
+            reason = null;
+            IntPtr factory = IntPtr.Zero;
+            IntPtr matchedAdapter = IntPtr.Zero;
+            IntPtr matchedOutput = IntPtr.Zero;
+            IntPtr output1 = IntPtr.Zero;
+            try
+            {
+                Guid fIid = IID_IDXGIFactory1;
+                int hr = CreateDXGIFactory1(ref fIid, out factory);
+                if (hr != 0 || factory == IntPtr.Zero)
+                {
+                    reason = "dxgi_factory_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    return false;
+                }
+
+                EnumAdapters1Fn enumAdapters = (EnumAdapters1Fn)Marshal.GetDelegateForFunctionPointer(Vtbl(factory, 12), typeof(EnumAdapters1Fn));
+                for (uint ai = 0; ai < 16; ai++)
+                {
+                    IntPtr adapter = IntPtr.Zero;
+                    int ahr = enumAdapters(factory, ai, out adapter);
+                    if (ahr == DXGI_ERROR_NOT_FOUND || adapter == IntPtr.Zero) break;
+                    if (ahr != 0)
+                    {
+                        SafeRelease(ref adapter);
+                        continue;
+                    }
+
+                    EnumOutputsFn enumOutputs = (EnumOutputsFn)Marshal.GetDelegateForFunctionPointer(Vtbl(adapter, 7), typeof(EnumOutputsFn));
+                    for (uint oi = 0; oi < 16; oi++)
+                    {
+                        IntPtr output = IntPtr.Zero;
+                        int ohr = enumOutputs(adapter, oi, out output);
+                        if (ohr == DXGI_ERROR_NOT_FOUND || output == IntPtr.Zero) break;
+                        if (ohr != 0)
+                        {
+                            SafeRelease(ref output);
+                            continue;
+                        }
+
+                        OutputGetDescFn getDesc = (OutputGetDescFn)Marshal.GetDelegateForFunctionPointer(Vtbl(output, 7), typeof(OutputGetDescFn));
+                        DXGI_OUTPUT_DESC desc;
+                        if (getDesc(output, out desc) == 0 && desc.AttachedToDesktop)
+                        {
+                            int dw = desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left;
+                            int dh = desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top;
+                            if (desc.DesktopCoordinates.Left == sx && desc.DesktopCoordinates.Top == sy && dw == w && dh == h)
+                            {
+                                if (desc.Rotation != 1 && desc.Rotation != 0)
+                                {
+                                    SafeRelease(ref output);
+                                    SafeRelease(ref adapter);
+                                    reason = "dxgi_rotated_display";
+                                    return false;
+                                }
+                                matchedAdapter = adapter;
+                                matchedOutput = output;
+                                adapter = IntPtr.Zero;
+                                output = IntPtr.Zero;
+                                break;
+                            }
+                        }
+                        SafeRelease(ref output);
+                    }
+                    SafeRelease(ref adapter);
+                    if (matchedOutput != IntPtr.Zero) break;
+                }
+
+                if (matchedAdapter == IntPtr.Zero || matchedOutput == IntPtr.Zero)
+                {
+                    reason = "dxgi_output_not_found";
+                    return false;
+                }
+
+                int[] levels = new int[] { 0xb100, 0xb000, 0xa100, 0xa000, 0x9300 };
+                int pickedLevel = 0;
+                hr = D3D11CreateDevice(matchedAdapter, 0, IntPtr.Zero, 0x20, levels, (uint)levels.Length, 7, out device, out pickedLevel, out context);
+                if (hr != 0 || device == IntPtr.Zero || context == IntPtr.Zero)
+                {
+                    reason = "dxgi_d3d11_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    Dispose();
+                    return false;
+                }
+
+                Guid o1Iid = IID_IDXGIOutput1;
+                hr = Marshal.QueryInterface(matchedOutput, ref o1Iid, out output1);
+                if (hr != 0 || output1 == IntPtr.Zero)
+                {
+                    reason = "dxgi_output1_unsupported";
+                    Dispose();
+                    return false;
+                }
+
+                DuplicateOutputFn dupFn = (DuplicateOutputFn)Marshal.GetDelegateForFunctionPointer(Vtbl(output1, 22), typeof(DuplicateOutputFn));
+                hr = dupFn(output1, device, out duplication);
+                if (hr != 0 || duplication == IntPtr.Zero)
+                {
+                    if (hr == DXGI_ERROR_UNSUPPORTED) reason = "dxgi_unsupported";
+                    else if (hr == DXGI_ERROR_ACCESS_DENIED || hr == E_ACCESSDENIED) reason = "dxgi_access_denied";
+                    else if (hr == DXGI_ERROR_SESSION_DISCONNECTED) reason = "dxgi_session_disconnected";
+                    else reason = "dxgi_dup_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    Dispose();
+                    return false;
+                }
+
+                DuplGetDescFn duplGetDesc = (DuplGetDescFn)Marshal.GetDelegateForFunctionPointer(Vtbl(duplication, 7), typeof(DuplGetDescFn));
+                DXGI_OUTDUPL_DESC ddesc;
+                duplGetDesc(duplication, out ddesc);
+                if (ddesc.Rotation != 1 && ddesc.Rotation != 0)
+                {
+                    reason = "dxgi_rotated_display";
+                    Dispose();
+                    return false;
+                }
+
+                srcW = ddesc.ModeDesc.Width > 0 ? (int)ddesc.ModeDesc.Width : w;
+                srcH = ddesc.ModeDesc.Height > 0 ? (int)ddesc.ModeDesc.Height : h;
+                if (srcW != w || srcH != h)
+                {
+                    reason = "dxgi_size_mismatch";
+                    Dispose();
+                    return false;
+                }
+
+                D3D11_TEXTURE2D_DESC sdesc = new D3D11_TEXTURE2D_DESC();
+                sdesc.Width = (uint)srcW;
+                sdesc.Height = (uint)srcH;
+                sdesc.MipLevels = 1;
+                sdesc.ArraySize = 1;
+                sdesc.Format = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
+                sdesc.SampleCount = 1;
+                sdesc.SampleQuality = 0;
+                sdesc.Usage = 3; // D3D11_USAGE_STAGING
+                sdesc.BindFlags = 0;
+                sdesc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+                sdesc.MiscFlags = 0;
+
+                CreateTexture2DFn createTex = (CreateTexture2DFn)Marshal.GetDelegateForFunctionPointer(Vtbl(device, 5), typeof(CreateTexture2DFn));
+                hr = createTex(device, ref sdesc, IntPtr.Zero, out stagingTex);
+                if (hr != 0 || stagingTex == IntPtr.Zero)
+                {
+                    reason = "dxgi_staging_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    Dispose();
+                    return false;
+                }
+
+                stagingW = srcW;
+                stagingH = srcH;
+                initMonX = sx;
+                initMonY = sy;
+                hasFrame = false;
+                lastCursorX = -9999;
+                lastCursorY = -9999;
+                lastCursorHandle = IntPtr.Zero;
+                lastCursorVisible = false;
+                lastDrawnCursorX = -9999;
+                lastDrawnCursorY = -9999;
+
+                acquireFn = (AcquireNextFrameFn)Marshal.GetDelegateForFunctionPointer(Vtbl(duplication, 8), typeof(AcquireNextFrameFn));
+                dirtyRectsFn = (GetFrameDirtyRectsFn)Marshal.GetDelegateForFunctionPointer(Vtbl(duplication, 9), typeof(GetFrameDirtyRectsFn));
+                moveRectsFn = (GetFrameMoveRectsFn)Marshal.GetDelegateForFunctionPointer(Vtbl(duplication, 10), typeof(GetFrameMoveRectsFn));
+                releaseFn = (ReleaseFrameFn)Marshal.GetDelegateForFunctionPointer(Vtbl(duplication, 14), typeof(ReleaseFrameFn));
+                mapFn = (CtxMapFn)Marshal.GetDelegateForFunctionPointer(Vtbl(context, 14), typeof(CtxMapFn));
+                unmapFn = (CtxUnmapFn)Marshal.GetDelegateForFunctionPointer(Vtbl(context, 15), typeof(CtxUnmapFn));
+                copyRegionFn = (CtxCopySubresourceRegionFn)Marshal.GetDelegateForFunctionPointer(Vtbl(context, 46), typeof(CtxCopySubresourceRegionFn));
+                copyResFn = (CtxCopyResourceFn)Marshal.GetDelegateForFunctionPointer(Vtbl(context, 47), typeof(CtxCopyResourceFn));
+
+                int cleanCount = srcW * srcH;
+                if (cleanPixels == null || cleanPixels.Length != cleanCount)
+                {
+                    cleanPixels = new int[cleanCount];
+                }
+                return true;
+            }
+            catch (DllNotFoundException)
+            {
+                reason = "dxgi_dll_missing";
+                Dispose();
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                reason = "dxgi_entrypoint_missing";
+                Dispose();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                reason = "dxgi_init_err_" + ex.GetType().Name;
+                Dispose();
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref output1);
+                SafeRelease(ref matchedOutput);
+                SafeRelease(ref matchedAdapter);
+                SafeRelease(ref factory);
+            }
+        }
+
+        private void EnsureScaleMaps(int targetW, int targetH)
+        {
+            if (xMap == null || xMap.Length != targetW || mapSrcW != srcW || mapDstW != targetW)
+            {
+                xMap = new int[targetW];
+                for (int dx = 0; dx < targetW; dx++)
+                {
+                    int mapped = (int)(((long)dx * (long)srcW) / targetW);
+                    if (mapped >= srcW) mapped = srcW - 1;
+                    xMap[dx] = mapped;
+                }
+                mapSrcW = srcW;
+                mapDstW = targetW;
+            }
+            if (yMap == null || yMap.Length != targetH || mapSrcH != srcH || mapDstH != targetH)
+            {
+                yMap = new int[targetH];
+                for (int dy = 0; dy < targetH; dy++)
+                {
+                    int mapped = (int)(((long)dy * (long)srcH) / targetH);
+                    if (mapped >= srcH) mapped = srcH - 1;
+                    yMap[dy] = mapped;
+                }
+                mapSrcH = srcH;
+                mapDstH = targetH;
+            }
+        }
+
+        private unsafe void CopyCleanRectToOutput(int[] outBuf, int targetW, int targetH, int rx, int ry, int rw, int rh)
+        {
+            int x0 = Math.Max(0, rx);
+            int y0 = Math.Max(0, ry);
+            int x1 = Math.Min(targetW, rx + rw);
+            int y1 = Math.Min(targetH, ry + rh);
+            if (x1 <= x0 || y1 <= y0) return;
+
+            fixed (int* pClean = cleanPixels)
+            fixed (int* pDst = outBuf)
+            {
+                if (srcW == targetW && srcH == targetH)
+                {
+                    int span = x1 - x0;
+                    for (int y = y0; y < y1; y++)
+                    {
+                        CopyRowWords(pClean + y * srcW + x0, pDst + y * targetW + x0, span);
+                    }
+                }
+                else
+                {
+                    EnsureScaleMaps(targetW, targetH);
+                    bool use2xBox = (srcW >= targetW + (targetW >> 1)) && (srcH >= targetH + (targetH >> 1));
+                    int maxSrcX = srcW - 1;
+                    int maxSrcY = srcH - 1;
+                    fixed (int* pXMap = xMap)
+                    fixed (int* pYMap = yMap)
+                    {
+                        if (use2xBox)
+                        {
+                            for (int dy = y0; dy < y1; dy++)
+                            {
+                                int sy0 = pYMap[dy];
+                                int sy1 = sy0 < maxSrcY ? sy0 + 1 : sy0;
+                                int* sr0 = pClean + sy0 * srcW;
+                                int* sr1 = pClean + sy1 * srcW;
+                                int* dr = pDst + dy * targetW;
+                                for (int dx = x0; dx < x1; dx++)
+                                {
+                                    int sx0 = pXMap[dx];
+                                    int sx1 = sx0 < maxSrcX ? sx0 + 1 : sx0;
+                                    int p00 = sr0[sx0];
+                                    int p01 = sr0[sx1];
+                                    int p10 = sr1[sx0];
+                                    int p11 = sr1[sx1];
+                                    int h0 = (((p00 ^ p01) & 0xFEFEFE) >> 1) + (p00 & p01);
+                                    int h1 = (((p10 ^ p11) & 0xFEFEFE) >> 1) + (p10 & p11);
+                                    dr[dx] = (((h0 ^ h1) & 0xFEFEFE) >> 1) + (h0 & h1);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int dy = y0; dy < y1; dy++)
+                            {
+                                int* sr = pClean + pYMap[dy] * srcW;
+                                int* dr = pDst + dy * targetW;
+                                for (int dx = x0; dx < x1; dx++)
+                                {
+                                    int sx0 = pXMap[dx];
+                                    int sx1 = sx0 < maxSrcX ? sx0 + 1 : sx0;
+                                    int a = sr[sx0];
+                                    int b = sr[sx1];
+                                    dr[dx] = (((a ^ b) & 0xFEFEFE) >> 1) + (a & b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private unsafe void DrawCursorOverlay(int[] outBuf, int targetW, int targetH, int curX, int curY, IntPtr hCursor, bool visible)
+        {
+            if (!visible) return;
+            int relX = (srcW == targetW) ? (curX - initMonX) : (int)(((long)(curX - initMonX) * targetW) / Math.Max(1, srcW));
+            int relY = (srcH == targetH) ? (curY - initMonY) : (int)(((long)(curY - initMonY) * targetH) / Math.Max(1, srcH));
+            if (relX < -32 || relY < -32 || relX >= targetW + 32 || relY >= targetH + 32) return;
+
+            int hotX = 0;
+            int hotY = 0;
+            if (hCursor != IntPtr.Zero)
+            {
+                if (hCursor == cachedCursorHandle)
+                {
+                    hotX = cachedHotX;
+                    hotY = cachedHotY;
+                }
+                else
+                {
+                    IntPtr hCopy = CopyIcon(hCursor);
+                    if (hCopy != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            ICONINFO ii;
+                            if (GetIconInfo(hCopy, out ii))
+                            {
+                                hotX = ii.xHotspot;
+                                hotY = ii.yHotspot;
+                                if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+                                if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                            }
+                            cachedCursorHandle = hCursor;
+                            cachedHotX = hotX;
+                            cachedHotY = hotY;
+                        }
+                        finally
+                        {
+                            DestroyIcon(hCopy);
+                        }
+                    }
+                }
+            }
+
+            int drawX = relX - hotX;
+            int drawY = relY - hotY;
+            int padX = Math.Max(0, drawX);
+            int padY = Math.Max(0, drawY);
+            int patchW = Math.Min(targetW, drawX + 48) - padX;
+            int patchH = Math.Min(targetH, drawY + 48) - padY;
+            if (patchW <= 0 || patchH <= 0) return;
+
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr hDib = IntPtr.Zero;
+            IntPtr oldObj = IntPtr.Zero;
+            try
+            {
+                memDc = CreateCompatibleDC(IntPtr.Zero);
+                if (memDc == IntPtr.Zero) return;
+                BITMAPINFO bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = patchW;
+                bmi.bmiHeader.biHeight = -patchH;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+                IntPtr dibBits;
+                hDib = CreateDIBSection(memDc, ref bmi, 0, out dibBits, IntPtr.Zero, 0);
+                if (hDib == IntPtr.Zero || dibBits == IntPtr.Zero) return;
+                oldObj = SelectObject(memDc, hDib);
+
+                fixed (int* pDst = outBuf)
+                {
+                    int* pPatch = (int*)dibBits.ToPointer();
+                    for (int y = 0; y < patchH; y++)
+                    {
+                        CopyRowWords(pDst + (padY + y) * targetW + padX, pPatch + y * patchW, patchW);
+                    }
+                }
+
+                IntPtr iconToDraw = hCursor != IntPtr.Zero ? hCursor : LoadCursor(IntPtr.Zero, new IntPtr(32512));
+                if (iconToDraw != IntPtr.Zero)
+                {
+                    DrawIconEx(memDc, drawX - padX, drawY - padY, iconToDraw, 0, 0, 0, IntPtr.Zero, 0x0003);
+                    GdiFlush();
+                    fixed (int* pDst = outBuf)
+                    {
+                        int* pPatch = (int*)dibBits.ToPointer();
+                        for (int y = 0; y < patchH; y++)
+                        {
+                            CopyRowWords(pPatch + y * patchW, pDst + (padY + y) * targetW + padX, patchW);
+                        }
+                    }
+                    lastDrawnCursorX = drawX;
+                    lastDrawnCursorY = drawY;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (memDc != IntPtr.Zero)
+                {
+                    if (oldObj != IntPtr.Zero) SelectObject(memDc, oldObj);
+                    if (hDib != IntPtr.Zero) DeleteObject(hDib);
+                    DeleteDC(memDc);
+                }
+                else if (hDib != IntPtr.Zero)
+                {
+                    DeleteObject(hDib);
+                }
+            }
+        }
+
+        private RECT MapAndClampToTarget(RECT r, int targetW, int targetH)
+        {
+            RECT outR = new RECT();
+            int rx0 = (srcW == targetW) ? r.Left : (int)(((long)r.Left * targetW) / Math.Max(1, srcW));
+            int ry0 = (srcH == targetH) ? r.Top : (int)(((long)r.Top * targetH) / Math.Max(1, srcH));
+            int rx1 = (srcW == targetW) ? r.Right : (int)(((long)r.Right * targetW + srcW - 1) / Math.Max(1, srcW));
+            int ry1 = (srcH == targetH) ? r.Bottom : (int)(((long)r.Bottom * targetH + srcH - 1) / Math.Max(1, srcH));
+            outR.Left = Math.Max(0, ((rx0 - 2) / 8) * 8);
+            outR.Top = Math.Max(0, ((ry0 - 2) / 8) * 8);
+            outR.Right = Math.Min(targetW, ((rx1 + 9) / 8) * 8);
+            outR.Bottom = Math.Min(targetH, ((ry1 + 9) / 8) * 8);
+            return outR;
+        }
+
+        private void AddMergedRect(List<RECT> list, RECT nr)
+        {
+            if (nr.Right <= nr.Left || nr.Bottom <= nr.Top) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                RECT ex = list[i];
+                if (nr.Left <= ex.Right + 16 && nr.Right >= ex.Left - 16 &&
+                    nr.Top <= ex.Bottom + 16 && nr.Bottom >= ex.Top - 16)
+                {
+                    ex.Left = Math.Min(ex.Left, nr.Left);
+                    ex.Top = Math.Min(ex.Top, nr.Top);
+                    ex.Right = Math.Max(ex.Right, nr.Right);
+                    ex.Bottom = Math.Max(ex.Bottom, nr.Bottom);
+                    list[i] = ex;
+                    return;
+                }
+            }
+            list.Add(nr);
+        }
+
+        // status: 0 = OK (new pixels in outBuf), 1 = Unchanged, 2 = Fatal/AccessLost (fallback to GDI)
+        public unsafe int Acquire(
+            ref int[] outBuf,
+            int targetW,
+            int targetH,
+            bool forceFull,
+            bool showCursor,
+            out int outRectCount,
+            out int[] outRX,
+            out int[] outRY,
+            out int[] outRW,
+            out int[] outRH,
+            out bool outFull,
+            out string failReason
+        )
+        {
+            outRectCount = 0;
+            outRX = rectXArr;
+            outRY = rectYArr;
+            outRW = rectWArr;
+            outRH = rectHArr;
+            outFull = false;
+            failReason = null;
+
+            int outCount = targetW * targetH;
+            bool outSizeChanged = (outBuf == null || outBuf.Length != outCount);
+            if (outSizeChanged)
+            {
+                outBuf = new int[outCount];
+            }
+
+            uint timeoutMs = hasFrame ? 25u : 150u;
+            DXGI_OUTDUPL_FRAME_INFO frameInfo;
+            IntPtr desktopRes = IntPtr.Zero;
+            IntPtr desktopTex = IntPtr.Zero;
+            bool frameAcquired = false;
+            bool mapped = false;
+            try
+            {
+                int hr = acquireFn(duplication, timeoutMs, out frameInfo, out desktopRes);
+                if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                {
+                    if (!hasFrame)
+                    {
+                        // No first DXGI frame yet; return transient unchanged/miss so caller can GDI once without tearing down DXGI
+                        return 3;
+                    }
+                    // Check if cursor moved locally even without DWM present
+                    CURSORINFO ciWait = new CURSORINFO();
+                    ciWait.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+                    bool hasCiWait = GetCursorInfo(ref ciWait) && (ciWait.flags & 1) != 0;
+                    int curXW = hasCiWait ? ciWait.ptScreenPos.X : lastCursorX;
+                    int curYW = hasCiWait ? ciWait.ptScreenPos.Y : lastCursorY;
+                    IntPtr hCurW = hasCiWait ? ciWait.hCursor : IntPtr.Zero;
+                    bool curChangedW = showCursor && (hasCiWait != lastCursorVisible || curXW != lastCursorX || curYW != lastCursorY || hCurW != lastCursorHandle);
+                    if (!curChangedW && !forceFull && !outSizeChanged)
+                    {
+                        return 1;
+                    }
+                    if (forceFull || outSizeChanged)
+                    {
+                        CopyCleanRectToOutput(outBuf, targetW, targetH, 0, 0, targetW, targetH);
+                        DrawCursorOverlay(outBuf, targetW, targetH, curXW, curYW, hCurW, showCursor && hasCiWait);
+                        lastCursorX = curXW;
+                        lastCursorY = curYW;
+                        lastCursorVisible = hasCiWait;
+                        lastCursorHandle = hCurW;
+                        outFull = true;
+                        return 0;
+                    }
+                    // Cursor-only dirty update
+                    List<RECT> curRects = new List<RECT>(2);
+                    if (lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                    {
+                        RECT oldR = new RECT();
+                        oldR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                        oldR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                        oldR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                        oldR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                        CopyCleanRectToOutput(outBuf, targetW, targetH, oldR.Left, oldR.Top, oldR.Right - oldR.Left, oldR.Bottom - oldR.Top);
+                        AddMergedRect(curRects, oldR);
+                    }
+                    DrawCursorOverlay(outBuf, targetW, targetH, curXW, curYW, hCurW, hasCiWait);
+                    if (lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                    {
+                        RECT newR = new RECT();
+                        newR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                        newR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                        newR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                        newR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                        AddMergedRect(curRects, newR);
+                    }
+                    lastCursorX = curXW;
+                    lastCursorY = curYW;
+                    lastCursorVisible = hasCiWait;
+                    lastCursorHandle = hCurW;
+                    outRectCount = Math.Min(curRects.Count, rectXArr.Length);
+                    for (int i = 0; i < outRectCount; i++)
+                    {
+                        outRX[i] = curRects[i].Left;
+                        outRY[i] = curRects[i].Top;
+                        outRW[i] = Math.Max(1, curRects[i].Right - curRects[i].Left);
+                        outRH[i] = Math.Max(1, curRects[i].Bottom - curRects[i].Top);
+                    }
+                    return outRectCount > 0 ? 0 : 1;
+                }
+                if (hr != 0 || desktopRes == IntPtr.Zero)
+                {
+                    if (hr == DXGI_ERROR_ACCESS_LOST) failReason = "dxgi_access_lost";
+                    else if (hr == DXGI_ERROR_SESSION_DISCONNECTED) failReason = "dxgi_session_disconnected";
+                    else if (hr == DXGI_ERROR_INVALID_CALL) failReason = "dxgi_invalid_call";
+                    else failReason = "dxgi_acquire_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    return 2;
+                }
+                frameAcquired = true;
+
+                // Track cursor position
+                CURSORINFO ci = new CURSORINFO();
+                ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+                bool hasCi = GetCursorInfo(ref ci) && (ci.flags & 1) != 0;
+                int curX = hasCi ? ci.ptScreenPos.X : (initMonX + frameInfo.PointerPosition.Position.X);
+                int curY = hasCi ? ci.ptScreenPos.Y : (initMonY + frameInfo.PointerPosition.Position.Y);
+                bool curVis = hasCi || frameInfo.PointerPosition.Visible;
+                IntPtr curHandle = hasCi ? ci.hCursor : IntPtr.Zero;
+                bool curChanged = showCursor && (curVis != lastCursorVisible || curX != lastCursorX || curY != lastCursorY || curHandle != lastCursorHandle);
+
+                // Pointer-only update (no desktop pixel changes)
+                if (hasFrame && !forceFull && !outSizeChanged && frameInfo.LastPresentTime == 0 && frameInfo.TotalMetadataBufferSize == 0)
+                {
+                    if (!curChanged) return 1;
+                    List<RECT> curRects2 = new List<RECT>(2);
+                    if (lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                    {
+                        RECT oldR = new RECT();
+                        oldR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                        oldR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                        oldR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                        oldR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                        CopyCleanRectToOutput(outBuf, targetW, targetH, oldR.Left, oldR.Top, oldR.Right - oldR.Left, oldR.Bottom - oldR.Top);
+                        AddMergedRect(curRects2, oldR);
+                    }
+                    DrawCursorOverlay(outBuf, targetW, targetH, curX, curY, curHandle, curVis);
+                    if (lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                    {
+                        RECT newR = new RECT();
+                        newR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                        newR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                        newR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                        newR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                        AddMergedRect(curRects2, newR);
+                    }
+                    lastCursorX = curX;
+                    lastCursorY = curY;
+                    lastCursorVisible = curVis;
+                    lastCursorHandle = curHandle;
+                    outRectCount = Math.Min(curRects2.Count, rectXArr.Length);
+                    for (int i = 0; i < outRectCount; i++)
+                    {
+                        outRX[i] = curRects2[i].Left;
+                        outRY[i] = curRects2[i].Top;
+                        outRW[i] = Math.Max(1, curRects2[i].Right - curRects2[i].Left);
+                        outRH[i] = Math.Max(1, curRects2[i].Bottom - curRects2[i].Top);
+                    }
+                    return outRectCount > 0 ? 0 : 1;
+                }
+
+                Guid texIid = IID_ID3D11Texture2D;
+                hr = Marshal.QueryInterface(desktopRes, ref texIid, out desktopTex);
+                if (hr != 0 || desktopTex == IntPtr.Zero)
+                {
+                    failReason = "dxgi_tex_qi_failed";
+                    return 2;
+                }
+
+                TexGetDescFn texGetDesc = (TexGetDescFn)Marshal.GetDelegateForFunctionPointer(Vtbl(desktopTex, 10), typeof(TexGetDescFn));
+                D3D11_TEXTURE2D_DESC tdesc;
+                texGetDesc(desktopTex, out tdesc);
+                if ((int)tdesc.Width != stagingW || (int)tdesc.Height != stagingH || tdesc.Format != 87)
+                {
+                    failReason = tdesc.Format != 87 ? ("dxgi_fmt_" + tdesc.Format) : "dxgi_resolution_changed";
+                    return 2;
+                }
+
+                rawRects.Clear();
+                bool needFullCopy = !hasFrame || forceFull || outSizeChanged || frameInfo.RectsCoalesced || frameInfo.TotalMetadataBufferSize == 0;
+
+                if (!needFullCopy)
+                {
+                    int metaNeed = (int)frameInfo.TotalMetadataBufferSize;
+                    if (metaBuf.Length < metaNeed)
+                    {
+                        metaBuf = new byte[Math.Max(metaNeed, metaBuf.Length * 2)];
+                    }
+                    GCHandle metaPin = default(GCHandle);
+                    try
+                    {
+                        metaPin = GCHandle.Alloc(metaBuf, GCHandleType.Pinned);
+                        IntPtr metaPtr = metaPin.AddrOfPinnedObject();
+                        uint moveBytes = 0;
+                        int mhr = moveRectsFn(duplication, (uint)metaNeed, metaPtr, out moveBytes);
+                        if (mhr == 0 && moveBytes >= 24)
+                        {
+                            int moveCount = (int)(moveBytes / 24u);
+                            for (int i = 0; i < moveCount; i++)
+                            {
+                                int off = i * 24 + 8; // DestinationRect starts after POINT SourcePoint (8B)
+                                RECT mr = new RECT();
+                                mr.Left = Math.Max(0, BitConverter.ToInt32(metaBuf, off));
+                                mr.Top = Math.Max(0, BitConverter.ToInt32(metaBuf, off + 4));
+                                mr.Right = Math.Min(srcW, BitConverter.ToInt32(metaBuf, off + 8));
+                                mr.Bottom = Math.Min(srcH, BitConverter.ToInt32(metaBuf, off + 12));
+                                if (mr.Right > mr.Left && mr.Bottom > mr.Top)
+                                {
+                                    rawRects.Add(mr);
+                                }
+                            }
+                        }
+                        int dirtyOffset = (int)moveBytes;
+                        uint dirtyRemain = metaNeed > dirtyOffset ? (uint)(metaNeed - dirtyOffset) : 0u;
+                        if (dirtyRemain >= 16)
+                        {
+                            uint dirtyBytes = 0;
+                            IntPtr dirtyPtr = new IntPtr(metaPtr.ToInt64() + dirtyOffset);
+                            int dhr = dirtyRectsFn(duplication, dirtyRemain, dirtyPtr, out dirtyBytes);
+                            if (dhr == 0 && dirtyBytes >= 16)
+                            {
+                                int dCount = (int)(dirtyBytes / 16u);
+                                for (int i = 0; i < dCount; i++)
+                                {
+                                    int off = dirtyOffset + i * 16;
+                                    RECT dr = new RECT();
+                                    dr.Left = Math.Max(0, BitConverter.ToInt32(metaBuf, off));
+                                    dr.Top = Math.Max(0, BitConverter.ToInt32(metaBuf, off + 4));
+                                    dr.Right = Math.Min(srcW, BitConverter.ToInt32(metaBuf, off + 8));
+                                    dr.Bottom = Math.Min(srcH, BitConverter.ToInt32(metaBuf, off + 12));
+                                    if (dr.Right > dr.Left && dr.Bottom > dr.Top)
+                                    {
+                                        rawRects.Add(dr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (metaPin.IsAllocated) metaPin.Free();
+                    }
+
+                    if (rawRects.Count == 0)
+                    {
+                        if (!curChanged) return 1;
+                    }
+                    else if (rawRects.Count > 24)
+                    {
+                        needFullCopy = true;
+                    }
+                    else
+                    {
+                        long area = 0;
+                        for (int i = 0; i < rawRects.Count; i++)
+                        {
+                            RECT rr = rawRects[i];
+                            area += (long)(rr.Right - rr.Left) * (long)(rr.Bottom - rr.Top);
+                        }
+                        if (area * 100L >= (long)srcW * (long)srcH * 58L)
+                        {
+                            needFullCopy = true;
+                        }
+                    }
+                }
+
+                if (needFullCopy)
+                {
+                    copyResFn(context, stagingTex, desktopTex);
+                }
+                else
+                {
+                    for (int i = 0; i < rawRects.Count; i++)
+                    {
+                        RECT rr = rawRects[i];
+                        D3D11_BOX box = new D3D11_BOX();
+                        box.Left = (uint)rr.Left;
+                        box.Top = (uint)rr.Top;
+                        box.Front = 0;
+                        box.Right = (uint)rr.Right;
+                        box.Bottom = (uint)rr.Bottom;
+                        box.Back = 1;
+                        copyRegionFn(context, stagingTex, 0, (uint)rr.Left, (uint)rr.Top, 0, desktopTex, 0, ref box);
+                    }
+                }
+
+                D3D11_MAPPED_SUBRESOURCE mapInfo;
+                hr = mapFn(context, stagingTex, 0, 1, 0, out mapInfo);
+                if (hr != 0 || mapInfo.pData == IntPtr.Zero)
+                {
+                    failReason = "dxgi_map_hr_" + hr.ToString("X8", CultureInfo.InvariantCulture);
+                    return 2;
+                }
+                mapped = true;
+
+                int pitchInts = (int)(mapInfo.RowPitch >> 2);
+                int* pSrc = (int*)mapInfo.pData.ToPointer();
+                fixed (int* pClean = cleanPixels)
+                {
+                    if (needFullCopy)
+                    {
+                        for (int y = 0; y < srcH; y++)
+                        {
+                            CopyRowWords(pSrc + y * pitchInts, pClean + y * srcW, srcW);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < rawRects.Count; i++)
+                        {
+                            RECT rr = rawRects[i];
+                            int rw = rr.Right - rr.Left;
+                            for (int y = rr.Top; y < rr.Bottom; y++)
+                            {
+                                CopyRowWords(pSrc + y * pitchInts + rr.Left, pClean + y * srcW + rr.Left, rw);
+                            }
+                        }
+                    }
+                }
+                unmapFn(context, stagingTex, 0);
+                mapped = false;
+                hasFrame = true;
+
+                // Restore old cursor patch in outBuf if we're doing partial update
+                List<RECT> targetDirty = new List<RECT>(16);
+                if (!needFullCopy && showCursor && curChanged && lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                {
+                    RECT oldCR = new RECT();
+                    oldCR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                    oldCR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                    oldCR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                    oldCR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                    CopyCleanRectToOutput(outBuf, targetW, targetH, oldCR.Left, oldCR.Top, oldCR.Right - oldCR.Left, oldCR.Bottom - oldCR.Top);
+                    AddMergedRect(targetDirty, oldCR);
+                }
+
+                if (needFullCopy)
+                {
+                    CopyCleanRectToOutput(outBuf, targetW, targetH, 0, 0, targetW, targetH);
+                    outFull = true;
+                }
+                else
+                {
+                    for (int i = 0; i < rawRects.Count; i++)
+                    {
+                        RECT tr = MapAndClampToTarget(rawRects[i], targetW, targetH);
+                        CopyCleanRectToOutput(outBuf, targetW, targetH, tr.Left, tr.Top, tr.Right - tr.Left, tr.Bottom - tr.Top);
+                        AddMergedRect(targetDirty, tr);
+                    }
+                }
+
+                if (showCursor)
+                {
+                    DrawCursorOverlay(outBuf, targetW, targetH, curX, curY, curHandle, curVis);
+                    if (!needFullCopy && curChanged && lastDrawnCursorX > -1000 && lastDrawnCursorY > -1000)
+                    {
+                        RECT newCR = new RECT();
+                        newCR.Left = Math.Max(0, lastDrawnCursorX - 2);
+                        newCR.Top = Math.Max(0, lastDrawnCursorY - 2);
+                        newCR.Right = Math.Min(targetW, lastDrawnCursorX + 50);
+                        newCR.Bottom = Math.Min(targetH, lastDrawnCursorY + 50);
+                        AddMergedRect(targetDirty, newCR);
+                    }
+                    lastCursorX = curX;
+                    lastCursorY = curY;
+                    lastCursorVisible = curVis;
+                    lastCursorHandle = curHandle;
+                }
+
+                if (!needFullCopy)
+                {
+                    long tArea = 0;
+                    for (int i = 0; i < targetDirty.Count; i++)
+                    {
+                        RECT d = targetDirty[i];
+                        tArea += (long)(d.Right - d.Left) * (long)(d.Bottom - d.Top);
+                    }
+                    if (targetDirty.Count > 12 || tArea * 100L >= (long)targetW * (long)targetH * 58L)
+                    {
+                        outFull = true;
+                        outRectCount = 0;
+                    }
+                    else
+                    {
+                        outRectCount = targetDirty.Count;
+                        for (int i = 0; i < outRectCount; i++)
+                        {
+                            outRX[i] = targetDirty[i].Left;
+                            outRY[i] = targetDirty[i].Top;
+                            outRW[i] = Math.Max(1, targetDirty[i].Right - targetDirty[i].Left);
+                            outRH[i] = Math.Max(1, targetDirty[i].Bottom - targetDirty[i].Top);
+                        }
+                    }
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                failReason = "dxgi_ex_" + ex.GetType().Name;
+                return 2;
+            }
+            finally
+            {
+                if (mapped && stagingTex != IntPtr.Zero && context != IntPtr.Zero)
+                {
+                    try { unmapFn(context, stagingTex, 0); } catch { }
+                }
+                SafeRelease(ref desktopTex);
+                SafeRelease(ref desktopRes);
+                if (frameAcquired && duplication != IntPtr.Zero)
+                {
+                    try { releaseFn(duplication); } catch { }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            hasFrame = false;
+            acquireFn = null;
+            dirtyRectsFn = null;
+            moveRectsFn = null;
+            releaseFn = null;
+            mapFn = null;
+            unmapFn = null;
+            copyRegionFn = null;
+            copyResFn = null;
+            SafeRelease(ref stagingTex);
+            SafeRelease(ref duplication);
+            SafeRelease(ref context);
+            SafeRelease(ref device);
+            srcW = 0;
+            srcH = 0;
+            stagingW = 0;
+            stagingH = 0;
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
 
@@ -536,6 +1754,7 @@ internal static class CaptureHelper
         private int reqH = 0;
         private int reqTargetW = 0;
         private int reqTargetH = 0;
+        private bool reqShowCursor = true;
 
         public bool ResOk = false;
         public int[] ResPixels = null;
@@ -716,7 +1935,7 @@ internal static class CaptureHelper
             return true;
         }
 
-        private unsafe bool CaptureScreenRegion(int sx, int sy, int w, int h, int targetW, int targetH)
+        private unsafe bool CaptureScreenRegion(int sx, int sy, int w, int h, int targetW, int targetH, bool showCursor)
         {
             if (targetW <= 0) targetW = w;
             if (targetH <= 0) targetH = h;
@@ -1061,7 +2280,7 @@ internal static class CaptureHelper
                         }
                         else if (reqMode == 2)
                         {
-                            ResOk = CaptureScreenRegion(reqX, reqY, reqW, reqH, reqTargetW, reqTargetH);
+                            ResOk = CaptureScreenRegion(reqX, reqY, reqW, reqH, reqTargetW, reqTargetH, reqShowCursor);
                         }
                     }
                     catch (Exception ex)
@@ -1093,7 +2312,7 @@ internal static class CaptureHelper
             return ResOk && mons != null && mons.Length > 0;
         }
 
-        public bool RunCapture(int sx, int sy, int w, int h, int targetW, int targetH)
+        public bool RunCapture(int sx, int sy, int w, int h, int targetW, int targetH, bool showCursor)
         {
             reqMode = 2;
             reqX = sx;
@@ -1102,6 +2321,7 @@ internal static class CaptureHelper
             reqH = h;
             reqTargetW = targetW;
             reqTargetH = targetH;
+            reqShowCursor = showCursor;
             reqEv.Set();
             if (!doneEv.WaitOne(3500))
             {
@@ -1120,6 +2340,14 @@ internal static class CaptureHelper
     }
 
     private static Win32CaptureWorker capWorker = null;
+    private static DxgiDuplicator dxgiDup = null;
+    private static int[] dxgiOutPixels = null;
+    private static int dxgiRetryAfterTick = 0;
+    private static bool dxgiPermanentlyDisabled = false;
+    private static string activeCapMode = "";
+    private static string lastGdiReason = "";
+    private static int lastCapMsEmitTick = 0;
+    private static bool forceGdiEnv = (Environment.GetEnvironmentVariable("VDESK_FORCE_GDI") == "1");
     private static int[] cropPixels = null;
     private static int[] prevPixels = null;
     private static int prevW = 0;
@@ -1145,6 +2373,33 @@ internal static class CaptureHelper
     private static int lastMon = -1;
     private static int lastQuality = -1;
     private static int lastScalePct = -1;
+
+    private static void ReportCaptureMode(string mode, string reason)
+    {
+        string r = reason ?? "";
+        if (activeCapMode == mode && lastGdiReason == r) return;
+        activeCapMode = mode;
+        lastGdiReason = r;
+        if (mode == "dxgi")
+        {
+            Console.Error.WriteLine("MODE:dxgi");
+        }
+        else
+        {
+            Console.Error.WriteLine("MODE:gdi reason=" + (r.Length > 0 ? r : "fallback"));
+        }
+        Console.Error.Flush();
+    }
+
+    private static void ReportCaptureMs(long startTicks)
+    {
+        int now = Environment.TickCount;
+        if (unchecked((uint)(now - lastCapMsEmitTick)) < 450u) return;
+        lastCapMsEmitTick = now;
+        double ms = ((double)(System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0) / Math.Max(1.0, (double)System.Diagnostics.Stopwatch.Frequency);
+        Console.Error.WriteLine("CAPMS:" + Math.Round(ms, 1).ToString("0.0", CultureInfo.InvariantCulture));
+        Console.Error.Flush();
+    }
 
     private static Win32CaptureWorker GetWorker()
     {
@@ -1269,8 +2524,26 @@ internal static class CaptureHelper
         if ((count & 1) != 0) dst[count - 1] = src[count - 1];
     }
 
-    private static unsafe void CaptureAndWriteFrame(Stream stdout, int monIdx, double scale, int quality, bool forceKeyFrame, bool allowDirty, ImageCodecInfo jpegCodec)
+    private static int lastShowCursorFlag = -1;
+
+    private static void ReportCursorMode(bool hidden)
     {
+        int flag = hidden ? 1 : 0;
+        if (lastShowCursorFlag == flag) return;
+        lastShowCursorFlag = flag;
+        Console.Error.WriteLine(hidden ? "CURSOR:hidden" : "CURSOR:embedded");
+        Console.Error.Flush();
+    }
+
+    private static unsafe void CaptureAndWriteFrame(Stream stdout, int monIdx, double scale, int quality, bool forceKeyFrame, bool allowDirty, bool showCursor, ImageCodecInfo jpegCodec)
+    {
+        int desiredHidden = showCursor ? 0 : 1;
+        if (lastShowCursorFlag != -1 && lastShowCursorFlag != desiredHidden)
+        {
+            prevValid = false;
+            forceKeyFrame = true;
+        }
+        ReportCursorMode(!showCursor);
         MonEntry[] screens = GetCachedScreens();
         if (screens == null || screens.Length == 0)
         {
@@ -1291,36 +2564,250 @@ internal static class CaptureHelper
         int targetW = scale >= 0.99 ? mon.Width : Math.Max(480, (int)Math.Round(mon.Width * scale));
         int targetH = scale >= 0.99 ? mon.Height : Math.Max(270, (int)Math.Round(mon.Height * scale));
 
-        Win32CaptureWorker worker = null;
-        bool capOk = false;
-        for (int attempt = 0; attempt < 2; attempt++)
+        long capStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        int[] curPixels = null;
+        int fw = targetW;
+        int fh = targetH;
+        bool usedDxgi = false;
+        bool dxgiFull = false;
+        int dxgiRectCount = 0;
+        int[] dxgiRX = null;
+        int[] dxgiRY = null;
+        int[] dxgiRW = null;
+        int[] dxgiRH = null;
+        bool needForceKfAfterRecovery = false;
+
+        if (!dxgiPermanentlyDisabled)
         {
-            worker = GetWorker();
-            if (worker.RunCapture(mon.X, mon.Y, mon.Width, mon.Height, targetW, targetH))
+            if (forceGdiEnv)
             {
-                capOk = true;
-                break;
+                dxgiPermanentlyDisabled = true;
+                ReportCaptureMode("gdi", "forced_by_env");
             }
-        }
-        if (!capOk || worker == null || worker.ResPixels == null || worker.ResWidth <= 0 || worker.ResHeight <= 0)
-        {
-            if (worker != null && !string.IsNullOrEmpty(worker.ResError))
+            else if (GetSystemMetrics(0x1000) != 0)
             {
-                Console.Error.WriteLine(worker.ResError);
+                dxgiPermanentlyDisabled = true;
+                ReportCaptureMode("gdi", "rdp_session");
             }
-            WriteInt32LE(stdout, -1);
-            stdout.Flush();
-            return;
         }
 
-        int[] curPixels = worker.ResPixels;
-        int fw = worker.ResWidth;
-        int fh = worker.ResHeight;
+        int nowTick = Environment.TickCount;
+        bool canTryDxgi = !dxgiPermanentlyDisabled && (dxgiRetryAfterTick == 0 || unchecked(nowTick - dxgiRetryAfterTick) >= 0);
+        if (canTryDxgi)
+        {
+            if (dxgiDup == null || !dxgiDup.MatchesMonitor(mon.X, mon.Y, mon.Width, mon.Height))
+            {
+                if (dxgiDup == null) dxgiDup = new DxgiDuplicator();
+                string initReason;
+                if (dxgiDup.Init(mon.X, mon.Y, mon.Width, mon.Height, out initReason))
+                {
+                    dxgiRetryAfterTick = 0;
+                    if (activeCapMode != "dxgi")
+                    {
+                        needForceKfAfterRecovery = true;
+                        prevValid = false;
+                    }
+                    ReportCaptureMode("dxgi", "");
+                }
+                else
+                {
+                    int backoffMs = (initReason == "dxgi_access_denied" || initReason == "dxgi_session_disconnected") ? 5000 : 30000;
+                    dxgiRetryAfterTick = nowTick + backoffMs;
+                    if (dxgiRetryAfterTick == 0) dxgiRetryAfterTick = 1;
+                    prevValid = false;
+                    ReportCaptureMode("gdi", initReason ?? "dxgi_init_failed");
+                }
+            }
+
+            if (dxgiDup != null && dxgiDup.Initialized && dxgiDup.MatchesMonitor(mon.X, mon.Y, mon.Width, mon.Height))
+            {
+                bool forceFullDxgi = forceKeyFrame || needForceKfAfterRecovery || lastMon != monIdx || lastScalePct != scalePct;
+                string failReason;
+                int dStatus = dxgiDup.Acquire(
+                    ref dxgiOutPixels,
+                    targetW,
+                    targetH,
+                    forceFullDxgi,
+                    showCursor,
+                    out dxgiRectCount,
+                    out dxgiRX,
+                    out dxgiRY,
+                    out dxgiRW,
+                    out dxgiRH,
+                    out dxgiFull,
+                    out failReason
+                );
+                if (dStatus == 1)
+                {
+                    // Unchanged screen — zero CPU pixel copy, zero JPEG encode
+                    lastMon = monIdx;
+                    lastQuality = quality;
+                    lastScalePct = scalePct;
+                    deferredDirtyPending = false;
+                    ReportCaptureMs(capStartTicks);
+                    stdout.Write(zeroHeader, 0, 4);
+                    stdout.Flush();
+                    return;
+                }
+                if (dStatus == 0 && dxgiOutPixels != null)
+                {
+                    curPixels = dxgiOutPixels;
+                    usedDxgi = true;
+                    ReportCaptureMs(capStartTicks);
+                }
+                else if (dStatus == 2)
+                {
+                    dxgiDup.Dispose();
+                    int backoffMs = (failReason == "dxgi_access_lost" || failReason == "dxgi_invalid_call" || failReason == "dxgi_session_disconnected") ? 5000 : 20000;
+                    dxgiRetryAfterTick = Environment.TickCount + backoffMs;
+                    if (dxgiRetryAfterTick == 0) dxgiRetryAfterTick = 1;
+                    prevValid = false;
+                    ReportCaptureMode("gdi", failReason ?? "dxgi_lost");
+                }
+                // dStatus == 3: first DXGI frame timed out -> fall through to GDI once without tearing down DXGI
+            }
+        }
+
+        if (!usedDxgi)
+        {
+            if (activeCapMode != "dxgi" && activeCapMode != "gdi")
+            {
+                ReportCaptureMode("gdi", "fallback");
+            }
+            Win32CaptureWorker worker = null;
+            bool capOk = false;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                worker = GetWorker();
+                if (worker.RunCapture(mon.X, mon.Y, mon.Width, mon.Height, targetW, targetH, showCursor))
+                {
+                    capOk = true;
+                    break;
+                }
+            }
+            if (!capOk || worker == null || worker.ResPixels == null || worker.ResWidth <= 0 || worker.ResHeight <= 0)
+            {
+                if (worker != null && !string.IsNullOrEmpty(worker.ResError))
+                {
+                    Console.Error.WriteLine(worker.ResError);
+                }
+                WriteInt32LE(stdout, -1);
+                stdout.Flush();
+                return;
+            }
+            curPixels = worker.ResPixels;
+            fw = worker.ResWidth;
+            fh = worker.ResHeight;
+            ReportCaptureMs(capStartTicks);
+        }
+
         int pixelCount = fw * fh;
         if (prevPixels == null || prevPixels.Length != pixelCount)
         {
             prevPixels = new int[pixelCount];
             prevValid = false;
+        }
+
+        // Fast path: DXGI already provided native dirty/move rects — skip 64x64 full-screen pixel diff scan!
+        if (usedDxgi && allowDirty && !forceKeyFrame && !needForceKfAfterRecovery && !dxgiFull && dxgiRectCount > 0 && lastMon == monIdx && lastScalePct == scalePct)
+        {
+            fixed (int* pCurFast = curPixels)
+            fixed (int* pPrevFast = prevPixels)
+            {
+                int multiOffF = 16;
+                for (int i = 0; i < dxgiRectCount; i++)
+                {
+                    int rx = dxgiRX[i];
+                    int ry = dxgiRY[i];
+                    int rw = dxgiRW[i];
+                    int rh = dxgiRH[i];
+                    if (rx < 0 || ry < 0 || rx + rw > fw || ry + rh > fh || rw <= 0 || rh <= 0) continue;
+
+                    int cropCount = rw * rh;
+                    if (cropPixels == null || cropPixels.Length < cropCount)
+                    {
+                        cropPixels = new int[Math.Max(cropCount, 65536)];
+                    }
+                    GCHandle cropPin = default(GCHandle);
+                    try
+                    {
+                        cropPin = GCHandle.Alloc(cropPixels, GCHandleType.Pinned);
+                        int* cropBase = (int*)cropPin.AddrOfPinnedObject().ToPointer();
+                        for (int yy = 0; yy < rh; yy++)
+                        {
+                            int* srcPtr = pCurFast + (ry + yy) * fw + rx;
+                            int* prevPtr = pPrevFast + (ry + yy) * fw + rx;
+                            int* cropPtr = cropBase + yy * rw;
+                            CopyRowWords(srcPtr, prevPtr, rw);
+                            CopyRowWords(srcPtr, cropPtr, rw);
+                        }
+                        int patchAreaPct = (int)(((long)rw * (long)rh * 100L) / Math.Max(1L, (long)fw * (long)fh));
+                        int patchQ = patchAreaPct <= 10 ? Math.Min(82, quality + 18) : (patchAreaPct >= 35 ? Math.Max(32, quality - 14) : quality);
+                        using (Bitmap cropBmp = new Bitmap(rw, rh, rw * 4, PixelFormat.Format32bppRgb, cropPin.AddrOfPinnedObject()))
+                        {
+                            EncodeJpegToStream(cropBmp, patchQ, jpegCodec);
+                        }
+                    }
+                    finally
+                    {
+                        if (cropPin.IsAllocated) cropPin.Free();
+                    }
+
+                    byte[] jbuf = cachedMs.GetBuffer();
+                    int jlen = (int)cachedMs.Length;
+
+                    if (dxgiRectCount == 1)
+                    {
+                        int totalPkt = 28 + jlen;
+                        if (txPacketBuf.Length < totalPkt)
+                        {
+                            txPacketBuf = new byte[Math.Max(totalPkt, txPacketBuf.Length * 2)];
+                        }
+                        WriteBufInt32LE(txPacketBuf, 0, jlen);
+                        WriteBufInt32LE(txPacketBuf, 4, fw);
+                        WriteBufInt32LE(txPacketBuf, 8, fh);
+                        WriteBufInt32LE(txPacketBuf, 12, rx);
+                        WriteBufInt32LE(txPacketBuf, 16, ry);
+                        WriteBufInt32LE(txPacketBuf, 20, rw);
+                        WriteBufInt32LE(txPacketBuf, 24, rh);
+                        Buffer.BlockCopy(jbuf, 0, txPacketBuf, 28, jlen);
+                        lastMon = monIdx;
+                        lastQuality = quality;
+                        lastScalePct = scalePct;
+                        deferredDirtyPending = false;
+                        stdout.Write(txPacketBuf, 0, totalPkt);
+                        stdout.Flush();
+                        return;
+                    }
+
+                    int needed = multiOffF + 20 + jlen;
+                    if (multiPktBuf.Length < needed)
+                    {
+                        byte[] grown = new byte[Math.Max(needed, multiPktBuf.Length * 2)];
+                        Buffer.BlockCopy(multiPktBuf, 0, grown, 0, multiOffF);
+                        multiPktBuf = grown;
+                    }
+                    WriteBufInt32LE(multiPktBuf, multiOffF, jlen);
+                    WriteBufInt32LE(multiPktBuf, multiOffF + 4, rx);
+                    WriteBufInt32LE(multiPktBuf, multiOffF + 8, ry);
+                    WriteBufInt32LE(multiPktBuf, multiOffF + 12, rw);
+                    WriteBufInt32LE(multiPktBuf, multiOffF + 16, rh);
+                    Buffer.BlockCopy(jbuf, 0, multiPktBuf, multiOffF + 20, jlen);
+                    multiOffF += 20 + jlen;
+                }
+
+                WriteBufInt32LE(multiPktBuf, 0, -2);
+                WriteBufInt32LE(multiPktBuf, 4, dxgiRectCount);
+                WriteBufInt32LE(multiPktBuf, 8, fw);
+                WriteBufInt32LE(multiPktBuf, 12, fh);
+                lastMon = monIdx;
+                lastQuality = quality;
+                lastScalePct = scalePct;
+                deferredDirtyPending = false;
+                stdout.Write(multiPktBuf, 0, multiOffF);
+                stdout.Flush();
+                return;
+            }
         }
 
         const int TILE = 64;
@@ -1336,7 +2823,7 @@ internal static class CaptureHelper
         }
 
         int rectCount = 0;
-        bool needFull = forceKeyFrame || !prevValid || prevW != fw || prevH != fh || lastMon != monIdx || lastScalePct != scalePct;
+        bool needFull = forceKeyFrame || needForceKfAfterRecovery || (usedDxgi && dxgiFull) || !prevValid || prevW != fw || prevH != fh || lastMon != monIdx || lastScalePct != scalePct;
         bool fallbackToFull = needFull;
 
         fixed (int* pCurBase = curPixels)
@@ -1700,7 +3187,8 @@ internal static class CaptureHelper
                 int q = parts.Length >= 3 ? int.Parse(parts[2], CultureInfo.InvariantCulture) : 76;
                 bool kf = parts.Length >= 4 && parts[3] == "1";
                 bool dirty = parts.Length >= 5 && parts[4] == "1";
-                CaptureAndWriteFrame(stdout, m, s, q, kf, dirty, jpegCodec);
+                bool showCursor = !(parts.Length >= 6 && parts[5] == "0");
+                CaptureAndWriteFrame(stdout, m, s, q, kf, dirty, showCursor, jpegCodec);
             }
             catch (Exception ex)
             {
@@ -1713,6 +3201,8 @@ internal static class CaptureHelper
                 catch { }
             }
         }
+        if (dxgiDup != null) { try { dxgiDup.Dispose(); } catch { } dxgiDup = null; }
+        if (capWorker != null) { try { capWorker.Dispose(); } catch { } capWorker = null; }
         return 0;
     }
 }
@@ -4179,6 +5669,10 @@ class WindowsCaptureDaemon {
   private proc: ChildProcess | null = null;
   private rl: readline.Interface | null = null;
   private isNativeBinary = false;
+  private captureEngine: 'dxgi' | 'gdi' | 'ps1' = 'gdi';
+  private lastCapMs = 0;
+  private cursorSuppressed = false;
+  private stderrBuf = '';
   private rxBuf: Buffer = Buffer.alloc(0);
   private ready = false;
   private readyWaiters: Array<(ok: boolean) => void> = [];
@@ -4191,8 +5685,16 @@ class WindowsCaptureDaemon {
   private forcePsFallbackUntil = 0;
   private lastFallbackReason = '';
 
-  getMode(): 'native' | 'ps1' {
-    return this.isNativeBinary ? 'native' : 'ps1';
+  getMode(): 'dxgi' | 'gdi' | 'ps1' {
+    return this.isNativeBinary ? this.captureEngine : 'ps1';
+  }
+
+  getLastCapMs(): number {
+    return this.lastCapMs;
+  }
+
+  isCursorSuppressed(): boolean {
+    return this.isNativeBinary && this.cursorSuppressed;
   }
 
   getLastFallbackReason(): string {
@@ -4347,14 +5849,58 @@ class WindowsCaptureDaemon {
         spawnedProc = spawn(nativeExe, [], {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env },
         });
         this.proc = spawnedProc;
+        if (process.env.VDESK_FORCE_GDI === '1') {
+          this.captureEngine = 'gdi';
+          this.lastFallbackReason = 'forced_by_env';
+          logAgent('INFO', '[capture-native] VDESK_FORCE_GDI=1 set — forcing GDI capture fallback');
+        }
         spawnedProc.stdin?.on('error', () => {
           if (this.proc === spawnedProc) this.dispose();
         });
+        this.stderrBuf = '';
         spawnedProc.stderr?.on('data', (chunk: Buffer) => {
-          const text = chunk.toString('utf8').trim();
-          if (text) logAgent('WARN', `[capture-native] ${text}`);
+          this.stderrBuf += chunk.toString('utf8');
+          const lines = this.stderrBuf.split(/\r?\n/);
+          this.stderrBuf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const text = rawLine.trim();
+            if (!text) continue;
+            if (text === 'MODE:dxgi') {
+              const prev = this.captureEngine;
+              this.captureEngine = 'dxgi';
+              this.lastFallbackReason = '';
+              if (prev !== 'dxgi') logAgent('INFO', '[capture-native] Active capture engine: DXGI Desktop Duplication');
+            } else if (text.startsWith('MODE:gdi')) {
+              const match = /reason=([^\s]+)/.exec(text);
+              const reason = match ? match[1] : 'fallback';
+              const prev = this.captureEngine;
+              this.captureEngine = 'gdi';
+              this.lastFallbackReason = reason;
+              if (prev !== 'gdi' || reason === 'forced_by_env') {
+                logAgent('INFO', `[capture-native] Active capture engine: GDI fallback (reason=${reason})`);
+              }
+            } else if (text === 'CURSOR:hidden') {
+              if (!this.cursorSuppressed) {
+                this.cursorSuppressed = true;
+                logAgent('INFO', '[capture-native] Remote cursor suppressed for local predictive cursor');
+              }
+            } else if (text === 'CURSOR:embedded') {
+              if (this.cursorSuppressed) {
+                this.cursorSuppressed = false;
+                logAgent('INFO', '[capture-native] Remote cursor embedded in frames');
+              }
+            } else if (text.startsWith('CAPMS:')) {
+              const ms = Number(text.slice(6));
+              if (Number.isFinite(ms) && ms >= 0) {
+                this.lastCapMs = Math.round(ms * 10) / 10;
+              }
+            } else {
+              logAgent('WARN', `[capture-native] ${text}`);
+            }
+          }
         });
         if (spawnedProc.stdout) {
           spawnedProc.stdout.on('data', (chunk: Buffer) => {
@@ -4492,7 +6038,8 @@ class WindowsCaptureDaemon {
     scale: number,
     jpegQ: number,
     forceKeyFrame: boolean,
-    allowDirty: boolean
+    allowDirty: boolean,
+    hideCursor: boolean
   ): Promise<CaptureFrameResult | null> {
     const started = await this.ensureStarted();
     if (!started || !this.proc || this.proc.killed || !this.proc.stdin?.writable) {
@@ -4521,7 +6068,7 @@ class WindowsCaptureDaemon {
 
       try {
         const line = this.isNativeBinary
-          ? `${monitorIndex} ${scale} ${jpegQ} ${forceKeyFrame ? 1 : 0} ${allowDirty ? 1 : 0}\n`
+          ? `${monitorIndex} ${scale} ${jpegQ} ${forceKeyFrame ? 1 : 0} ${allowDirty ? 1 : 0} ${hideCursor ? 0 : 1}\n`
           : `${monitorIndex} ${scale} ${jpegQ}\n`;
         this.proc!.stdin!.write(line);
       } catch {
@@ -4541,7 +6088,8 @@ class WindowsCaptureDaemon {
     scale: number,
     jpegQ: number,
     forceKeyFrame: boolean,
-    allowDirty: boolean
+    allowDirty: boolean,
+    hideCursor = false
   ): Promise<CaptureFrameResult | null> {
     while (this.activeLock) {
       try {
@@ -4551,7 +6099,7 @@ class WindowsCaptureDaemon {
       }
     }
     const usedNative = this.isNativeBinary;
-    const p = this.runSingleCapture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty)
+    const p = this.runSingleCapture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty, hideCursor)
       .then((res) => {
         if (res && (res.unchanged || (res.jpegBuffer && res.jpegBuffer.length > 0) || (res.rects && res.rects.length > 0))) {
           this.consecutiveRuntimeNulls = 0;
@@ -4817,12 +6365,13 @@ function captureMonitorBinary(
   allowDirty = false,
   monitorWidth = 1920,
   wanHighRtt = false,
-  idleSharp = false
+  idleSharp = false,
+  hideCursor = false
 ): Promise<CaptureFrameResult | null> {
   const { scale, jpegQ } = getQualityParams(quality, monitorWidth, congestionLevel, wanHighRtt, idleSharp);
 
   if (process.platform === 'win32') {
-    return winCaptureDaemon.capture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty);
+    return winCaptureDaemon.capture(monitorIndex, scale, jpegQ, forceKeyFrame, allowDirty, hideCursor);
   }
 
   return new Promise((resolve) => {
@@ -5302,6 +6851,246 @@ async function startSilentAgent(): Promise<void> {
   let activeMonitorIndex = 0;
   let activeQuality: QualityPreset = 'balanced';
   let allowDirtyFrames = true;
+  let hideRemoteCursor = false;
+
+  // Phase 3: Secure atomic auto-update & automatic rollback state
+  const currentScriptPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+  const updateStatePath = path.join(BASE_DIR, 'update-state.json');
+  const prevBackupPath = currentScriptPath ? `${currentScriptPath}.prev` : '';
+  const stagedUpdatePath = currentScriptPath ? `${currentScriptPath}.new` : '';
+  const pinnedPubKeyPath = path.join(BASE_DIR, 'update-signing-pub.pem');
+
+  interface UpdateState {
+    status: 'verifying' | 'rollback' | 'ok';
+    fromVersion: string;
+    toVersion: string;
+    startedAt: number;
+    rollbackTimeoutMs: number;
+    reason?: string;
+  }
+
+  let pendingUpdatePayload: Record<string, unknown> | null = null;
+  let updateInProgress = false;
+  let rollbackWatchdog: ReturnType<typeof setTimeout> | null = null;
+
+  const readUpdateState = (): UpdateState | null => {
+    try {
+      if (!fs.existsSync(updateStatePath)) return null;
+      return JSON.parse(fs.readFileSync(updateStatePath, 'utf8')) as UpdateState;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeUpdateState = (st: UpdateState | null) => {
+    try {
+      if (!st) {
+        if (fs.existsSync(updateStatePath)) fs.unlinkSync(updateStatePath);
+        return;
+      }
+      fs.writeFileSync(updateStatePath, JSON.stringify(st, null, 2), 'utf8');
+    } catch (err) {
+      logAgent('WARN', `Failed to persist update-state.json: ${String(err)}`);
+    }
+  };
+
+  const triggerRollbackAndExit = (reason: string, toVersion: string, fromVersion: string) => {
+    logAgent('ERROR', `[auto-update] Triggering automatic rollback (${toVersion} -> ${fromVersion}): ${reason}`);
+    try {
+      if (prevBackupPath && fs.existsSync(prevBackupPath) && currentScriptPath) {
+        const tmpRestore = `${currentScriptPath}.restore`;
+        fs.copyFileSync(prevBackupPath, tmpRestore);
+        fs.renameSync(tmpRestore, currentScriptPath);
+      }
+      writeUpdateState({
+        status: 'rollback',
+        fromVersion,
+        toVersion,
+        startedAt: Date.now(),
+        rollbackTimeoutMs: 0,
+        reason,
+      });
+    } catch (err) {
+      logAgent('ERROR', `[auto-update] Rollback restore failed: ${String(err)}`);
+    }
+    if (process.env.VDESK_UPDATE_NO_REEXEC === '1') {
+      process.exit(43);
+    }
+    try {
+      const child = spawn(process.execPath, [currentScriptPath, ...process.argv.slice(2)], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+    } catch (err) {
+      logAgent('ERROR', `[auto-update] Failed to spawn rolled-back agent: ${String(err)}`);
+    }
+    process.exit(43);
+  };
+
+  const startupUpdateState = readUpdateState();
+  if (startupUpdateState?.status === 'verifying') {
+    const timeoutMs = Number(process.env.VDESK_UPDATE_ROLLBACK_MS || startupUpdateState.rollbackTimeoutMs || 120000);
+    const remaining = Math.max(2000, timeoutMs - Math.max(0, Date.now() - startupUpdateState.startedAt));
+    logAgent('INFO', `[auto-update] Verifying new version v${startupUpdateState.toVersion} (rollback watchdog=${remaining}ms)`);
+    rollbackWatchdog = setTimeout(() => {
+      rollbackWatchdog = null;
+      triggerRollbackAndExit(
+        `Versão v${startupUpdateState.toVersion} não autenticou no servidor em ${Math.round(timeoutMs / 1000)}s.`,
+        startupUpdateState.toVersion,
+        startupUpdateState.fromVersion
+      );
+    }, remaining);
+  }
+
+  const downloadUpdateBuffer = (downloadUrl: string, bearerToken: string): Promise<Buffer> => {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(downloadUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        reject(new Error(`Protocolo inválido para update: ${parsed.protocol}`));
+        return;
+      }
+      const mod = parsed.protocol === 'https:' ? https : http;
+      const req = mod.request(
+        parsed,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${bearerToken}` },
+          timeout: 30000,
+        },
+        (res) => {
+          if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+            res.resume();
+            reject(new Error(`Download falhou com HTTP ${res.statusCode || 0}`));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > 25 * 1024 * 1024) {
+              req.destroy(new Error('Pacote de atualização excede o limite de segurança (25 MB)'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => resolve(Buffer.concat(chunks)));
+          res.on('error', reject);
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error('Timeout no download da atualização')));
+      req.on('error', reject);
+      req.end();
+    });
+  };
+
+  const applyPendingAgentUpdate = async (sendSock: WebSocket, payload: Record<string, unknown>) => {
+    if (updateInProgress) return;
+    if (activeStream) {
+      pendingUpdatePayload = payload;
+      if (sendSock.readyState === WebSocket.OPEN) {
+        sendSock.send(JSON.stringify({
+          type: 'agent:update_status',
+          status: 'pending',
+          targetVersion: String(payload.version || ''),
+          message: 'Aguardando encerramento da sessão remota ativa.',
+        }));
+      }
+      return;
+    }
+    const targetVersion = String(payload.version || '').trim();
+    const expectedSha = String(payload.sha256 || '').trim().toLowerCase();
+    const signatureB64 = String(payload.signature || '').trim();
+    const pubKeyPem = String(payload.publicKeyPem || '').trim();
+    const downloadPath = String(payload.downloadPath || '/api/agent/update-bundle');
+    const token = String(payload.token || '').trim();
+    const rollbackTimeoutMs = Math.max(5000, Math.min(10 * 60 * 1000, Number(payload.rollbackTimeoutMs || process.env.VDESK_UPDATE_ROLLBACK_MS || 120000)));
+
+    const sendStatus = (status: string, message: string) => {
+      try {
+        if (sendSock.readyState === WebSocket.OPEN) {
+          sendSock.send(JSON.stringify({ type: 'agent:update_status', status, targetVersion, message }));
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    if (!currentScriptPath || !fs.existsSync(currentScriptPath) || !targetVersion || !expectedSha || !token) {
+      sendStatus('failed', 'Parâmetros ou caminho do agente inválidos para atualização automática.');
+      return;
+    }
+
+    updateInProgress = true;
+    try {
+      sendStatus('downloading', `Baixando versão v${targetVersion}...`);
+      const wsParsed = new URL(serverUrl);
+      const httpProto = wsParsed.protocol === 'wss:' ? 'https:' : 'http:';
+      const downloadUrl = `${httpProto}//${wsParsed.host}${downloadPath.startsWith('/') ? downloadPath : `/${downloadPath}`}`;
+      const buf = await downloadUpdateBuffer(downloadUrl, token);
+
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+      const shaA = Buffer.from(actualSha);
+      const shaB = Buffer.from(expectedSha);
+      if (shaA.length !== shaB.length || !crypto.timingSafeEqual(shaA, shaB)) {
+        throw new Error('Validação SHA-256 falhou (pacote corrompido ou alterado).');
+      }
+
+      // Verify Ed25519 signature (trust-on-first-use pin on disk so subsequent updates stay anchored)
+      if (signatureB64) {
+        let effectivePubKey = pubKeyPem;
+        if (fs.existsSync(pinnedPubKeyPath)) {
+          effectivePubKey = fs.readFileSync(pinnedPubKeyPath, 'utf8').trim();
+        }
+        if (effectivePubKey) {
+          const validSig = crypto.verify(null, buf, crypto.createPublicKey(effectivePubKey), Buffer.from(signatureB64, 'base64'));
+          if (!validSig) {
+            throw new Error('Assinatura Ed25519 inválida para o pacote de atualização.');
+          }
+          if (!fs.existsSync(pinnedPubKeyPath)) {
+            fs.writeFileSync(pinnedPubKeyPath, effectivePubKey, { encoding: 'utf8', mode: 0o600 });
+          }
+        }
+      }
+
+      sendStatus('applying', `Aplicando v${targetVersion} com backup para rollback...`);
+      fs.writeFileSync(stagedUpdatePath, buf);
+      fs.copyFileSync(currentScriptPath, prevBackupPath);
+      fs.renameSync(stagedUpdatePath, currentScriptPath);
+      writeUpdateState({
+        status: 'verifying',
+        fromVersion: AGENT_VERSION,
+        toVersion: targetVersion,
+        startedAt: Date.now(),
+        rollbackTimeoutMs,
+      });
+      logAgent('INFO', `[auto-update] Swapped to v${targetVersion} atomically (backup saved at ${prevBackupPath}). Restarting...`);
+      pendingUpdatePayload = null;
+      if (process.env.VDESK_UPDATE_NO_REEXEC === '1') {
+        updateInProgress = false;
+        return;
+      }
+      const child = spawn(process.execPath, [currentScriptPath, ...process.argv.slice(2)], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+      cleanupAll();
+      process.exit(0);
+    } catch (err) {
+      const msgText = err instanceof Error ? err.message : String(err);
+      logAgent('ERROR', `[auto-update] Failed: ${msgText}`);
+      try {
+        if (stagedUpdatePath && fs.existsSync(stagedUpdatePath)) fs.unlinkSync(stagedUpdatePath);
+      } catch {
+        // ignore
+      }
+      sendStatus('failed', msgText);
+      updateInProgress = false;
+    }
+  };
   let locked = false;
   let lockProcess: ChildProcess | null = null;
   let borderProcess: ChildProcess | null = null;
@@ -5378,6 +7167,8 @@ async function startSilentAgent(): Promise<void> {
             windowsUser: activeUser,
             monitors,
             locked,
+            serverRole: currentServerIdx === 0 ? 'primary' : 'backup',
+            connectedServerUrl: serverUrl,
           })
         );
       });
@@ -5779,9 +7570,149 @@ async function startSilentAgent(): Promise<void> {
   };
 
   startDirectLanServer();
-  logAgent('INFO', `Agent starting (version=${AGENT_VERSION}, serverUrl=${serverUrl})`);
+
+  const normalizeWsUrl = (raw: string): string | null => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+      if (!parsed.hostname) return null;
+      if (!parsed.pathname || parsed.pathname === '/') parsed.pathname = '/ws/agent';
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  };
+
+  let backupServerUrls: string[] = Array.isArray(config.backupServerUrls)
+    ? config.backupServerUrls.map((u) => normalizeWsUrl(String(u))).filter((u): u is string => Boolean(u))
+    : [];
+  let failoverDelayMs = Math.max(
+    1000,
+    Math.min(10 * 60 * 1000, Number(process.env.VDESK_FAILOVER_DELAY_MS || config.failoverDelayMs || 30_000))
+  );
+  let primaryDwellMs = Math.max(
+    1000,
+    Math.min(15 * 60 * 1000, Number(process.env.VDESK_PRIMARY_DWELL_MS || config.primaryDwellMs || 60_000))
+  );
+
+  const buildServerPool = (primary: string): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of [primary, ...backupServerUrls]) {
+      const norm = normalizeWsUrl(candidate) || candidate;
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out;
+  };
+
+  let primaryServerUrl = normalizeWsUrl(serverUrl) || serverUrl;
+  let serverPool = buildServerPool(primaryServerUrl);
+  let currentServerIdx = 0;
+  let primaryUnreachableSince: number | null = null;
+  let primaryHealthySince: number | null = null;
+  let primaryProbeTimer: ReturnType<typeof setInterval> | null = null;
+  let activeWsRef: WebSocket | null = null;
+  let intentionalSwitch = false;
+
+  const persistFailoverConfig = (nextBackups: string[], nextDelayMs: number, nextDwellMs: number) => {
+    backupServerUrls = nextBackups.map((u) => normalizeWsUrl(u)).filter((u): u is string => Boolean(u)).slice(0, 5);
+    failoverDelayMs = Math.max(1000, Math.min(10 * 60 * 1000, Number(process.env.VDESK_FAILOVER_DELAY_MS || nextDelayMs || 30_000)));
+    primaryDwellMs = Math.max(1000, Math.min(15 * 60 * 1000, Number(process.env.VDESK_PRIMARY_DWELL_MS || nextDwellMs || 60_000)));
+    const curUrl = serverPool[currentServerIdx] || serverUrl;
+    serverPool = buildServerPool(primaryServerUrl);
+    const foundIdx = serverPool.indexOf(curUrl);
+    currentServerIdx = foundIdx >= 0 ? foundIdx : 0;
+    try {
+      const nextCfg: AgentConfig = {
+        ...config,
+        backupServerUrls,
+        failoverDelayMs,
+        primaryDwellMs,
+      };
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(nextCfg, null, 2), 'utf8');
+      config.backupServerUrls = backupServerUrls;
+      config.failoverDelayMs = failoverDelayMs;
+      config.primaryDwellMs = primaryDwellMs;
+    } catch (err) {
+      logAgent('WARN', `[failover] Failed to persist failover config: ${String(err)}`);
+    }
+  };
+
+  const stopPrimaryProbe = () => {
+    if (primaryProbeTimer) {
+      clearInterval(primaryProbeTimer);
+      primaryProbeTimer = null;
+    }
+    primaryHealthySince = null;
+  };
+
+  const probePrimaryHealth = (urlToProbe: string): Promise<boolean> => {
+    return new Promise((resolve) => {
+      try {
+        const parsed = new URL(urlToProbe);
+        const isTls = parsed.protocol === 'wss:';
+        const mod = isTls ? https : http;
+        const healthUrl = `${isTls ? 'https:' : 'http:'}//${parsed.host}/api/health`;
+        const req = mod.get(healthUrl, { timeout: 4000 }, (res) => {
+          res.resume();
+          resolve(Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 300));
+        });
+        req.on('timeout', () => {
+          req.destroy();
+          resolve(false);
+        });
+        req.on('error', () => resolve(false));
+      } catch {
+        resolve(false);
+      }
+    });
+  };
+
+  const startPrimaryProbeIfOnBackup = () => {
+    stopPrimaryProbe();
+    if (currentServerIdx === 0 || serverPool.length <= 1) return;
+    const probeIntervalMs = Math.max(800, Math.min(15_000, Math.floor(primaryDwellMs / 3)));
+    logAgent('INFO', `[failover] Connected to backup server (${serverPool[currentServerIdx]}). Probing primary every ${probeIntervalMs}ms (dwell=${primaryDwellMs}ms)`);
+    primaryProbeTimer = setInterval(async () => {
+      if (currentServerIdx === 0) {
+        stopPrimaryProbe();
+        return;
+      }
+      const ok = await probePrimaryHealth(serverPool[0]);
+      if (!ok) {
+        primaryHealthySince = null;
+        return;
+      }
+      if (primaryHealthySince === null) {
+        primaryHealthySince = Date.now();
+        logAgent('INFO', `[failover] Primary server ${serverPool[0]} responded healthy; waiting ${primaryDwellMs}ms stability dwell`);
+        return;
+      }
+      if (Date.now() - primaryHealthySince >= primaryDwellMs) {
+        if (activeStream) {
+          return; // Never interrupt an active remote session to switch back
+        }
+        logAgent('INFO', `[failover] Primary server stable for ${primaryDwellMs}ms; returning to primary ${serverPool[0]}`);
+        stopPrimaryProbe();
+        primaryUnreachableSince = null;
+        currentServerIdx = 0;
+        serverUrl = serverPool[0];
+        intentionalSwitch = true;
+        try { activeWsRef?.close(1000, 'Failback to primary'); } catch { /* ignore */ }
+      }
+    }, probeIntervalMs);
+  };
+
+  logAgent('INFO', `Agent starting (version=${AGENT_VERSION}, serverUrl=${serverUrl}, backups=${backupServerUrls.length})`);
 
   const connect = () => {
+    serverUrl = serverPool[currentServerIdx] || primaryServerUrl;
+    const roleLabel = currentServerIdx === 0 ? 'primary' : 'backup';
     let ws: WebSocket;
     try {
       ws = new WebSocket(serverUrl, {
@@ -5789,8 +7720,9 @@ async function startSilentAgent(): Promise<void> {
         perMessageDeflate: false,
         handshakeTimeout: 10000,
       });
+      activeWsRef = ws;
     } catch (err) {
-      logAgent('ERROR', `WebSocket constructor failed: ${err instanceof Error ? err.message : String(err)}`);
+      logAgent('ERROR', `WebSocket constructor failed (${roleLabel}): ${err instanceof Error ? err.message : String(err)}`);
       setTimeout(connect, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
       return;
@@ -5931,23 +7863,50 @@ async function startSilentAgent(): Promise<void> {
       if (reconnectScheduled) return;
       reconnectScheduled = true;
       cleanupTimers();
+      stopPrimaryProbe();
       updateTrayState('connecting');
+      if (intentionalSwitch) {
+        intentionalSwitch = false;
+        reconnectDelay = 1000;
+        setTimeout(() => connect(), 150);
+        return;
+      }
       failedAttempts++;
+      if (currentServerIdx === 0) {
+        if (primaryUnreachableSince === null) primaryUnreachableSince = Date.now();
+        if (serverPool.length > 1 && Date.now() - primaryUnreachableSince >= failoverDelayMs) {
+          currentServerIdx = 1;
+          serverUrl = serverPool[currentServerIdx];
+          logAgent('WARN', `[failover] Primary unreachable for ${Math.round((Date.now() - primaryUnreachableSince) / 1000)}s; switching to backup server ${serverUrl}`);
+          reconnectDelay = 1000;
+          setTimeout(() => connect(), 250);
+          return;
+        }
+      } else if (serverPool.length > 1) {
+        // Backup failed too: cycle through remaining servers (wrapping back to primary)
+        currentServerIdx = (currentServerIdx + 1) % serverPool.length;
+        serverUrl = serverPool[currentServerIdx];
+        if (currentServerIdx === 0) {
+          primaryUnreachableSince = Date.now();
+        }
+        logAgent('WARN', `[failover] Backup disconnected (${reason}); trying ${currentServerIdx === 0 ? 'primary' : 'backup'} ${serverUrl}`);
+      }
       const jitterMs = Math.round(Math.random() * 400);
-      const waitMs = Math.round(Math.min(reconnectDelay, 30000) + jitterMs);
-      logAgent('WARN', `Disconnected (${reason}); reconnecting in ${waitMs}ms (failures=${failedAttempts})`);
+      const maxDelay = serverPool.length > 1 ? Math.min(30000, Math.max(1000, Math.floor(failoverDelayMs / 2))) : 30000;
+      const waitMs = Math.round(Math.min(reconnectDelay, maxDelay) + jitterMs);
+      logAgent('WARN', `Disconnected (${reason}); reconnecting to ${serverUrl} in ${waitMs}ms (failures=${failedAttempts})`);
       setTimeout(async () => {
-        if (config.serverUrl) {
-          serverUrl = config.serverUrl;
-        } else if (failedAttempts >= 3) {
+        if (!config.serverUrl && failedAttempts >= 3 && currentServerIdx === 0) {
           const discovered = await discoverServerViaLan();
           if (discovered && !discovered.includes('127.0.0.1')) {
-            serverUrl = discovered;
+            primaryServerUrl = discovered;
+            serverPool = buildServerPool(primaryServerUrl);
+            serverUrl = serverPool[0];
           }
         }
         connect();
       }, waitMs);
-      reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
+      reconnectDelay = Math.min(reconnectDelay * 1.5, maxDelay);
     };
 
     const forceTerminateAndReconnect = (reason: string) => {
@@ -6109,7 +8068,7 @@ async function startSilentAgent(): Promise<void> {
           const capturedMonitor = activeMonitorIndex;
           const keyIntervalMs = allowDirtyFrames ? 30000 : 10000;
           const wantKey = forceNextKeyFrame || doIdleRefine || !allowDirtyFrames || captureStart - lastKeyFrameAt >= keyIntervalMs;
-          const cap = await captureMonitorBinary(capturedMonitor, activeQuality, wantKey, congestionLevel, allowDirtyFrames, monW, isWanHighRtt, doIdleRefine);
+          const cap = await captureMonitorBinary(capturedMonitor, activeQuality, wantKey, congestionLevel, allowDirtyFrames, monW, isWanHighRtt, doIdleRefine, hideRemoteCursor);
           const sendSock = getStreamSocket();
           if (!activeStream || sendSock.readyState !== WebSocket.OPEN) return;
           if (capturedMonitor !== activeMonitorIndex) {
@@ -6132,7 +8091,10 @@ async function startSilentAgent(): Promise<void> {
                   type: 'agent:stream_stats',
                   version: AGENT_VERSION,
                   mode: winCaptureDaemon.getMode(),
+                  captureEngine: winCaptureDaemon.getMode(),
+                  rawCapMs: winCaptureDaemon.getLastCapMs(),
                   fallbackReason: winCaptureDaemon.getLastFallbackReason() || undefined,
+                  cursorHidden: hideRemoteCursor ? winCaptureDaemon.isCursorSuppressed() : false,
                   direct: sentDirect,
                   fps: Math.round((statsFramesSent / sec) * 10) / 10,
                   unchanged: statsUnchanged,
@@ -6406,6 +8368,13 @@ async function startSilentAgent(): Promise<void> {
         allowDirtyFrames = cfg.allowDirty;
         changed = true;
       }
+      if (typeof cfg.hideRemoteCursor === 'boolean' && cfg.hideRemoteCursor !== hideRemoteCursor) {
+        hideRemoteCursor = cfg.hideRemoteCursor;
+        if (hideRemoteCursor && winCaptureDaemon.getMode() === 'ps1') {
+          logAgent('WARN', 'Predictive cursor requested, but remote cursor suppression is unavailable in PowerShell capture fallback');
+        }
+        changed = true;
+      }
       if (typeof cfg.multiAdmin === 'boolean' && cfg.multiAdmin !== multiAdminActive) {
         multiAdminActive = cfg.multiAdmin;
         if (multiAdminActive) {
@@ -6630,10 +8599,50 @@ async function startSilentAgent(): Promise<void> {
             ws.close(4004, 'Agent protocol outdated');
             break;
           }
-          logAgent('INFO', `Authenticated with server (machineId=${machineId}, version=${AGENT_VERSION}, protocol=${AGENT_PROTOCOL_VERSION}, accessCode=${typeof msg.accessCode === 'string' ? msg.accessCode : currentAccessCode})`);
+          logAgent('INFO', `Authenticated with server (machineId=${machineId}, version=${AGENT_VERSION}, protocol=${AGENT_PROTOCOL_VERSION}, role=${currentServerIdx === 0 ? 'primary' : 'backup'}, accessCode=${typeof msg.accessCode === 'string' ? msg.accessCode : currentAccessCode})`);
+          if (currentServerIdx === 0) {
+            primaryUnreachableSince = null;
+            stopPrimaryProbe();
+          } else {
+            startPrimaryProbeIfOnBackup();
+          }
+          if (msg.failoverConfig && typeof msg.failoverConfig === 'object') {
+            const fc = msg.failoverConfig as { backupServerUrls?: unknown; failoverDelayMs?: unknown; primaryDwellMs?: unknown };
+            if (Array.isArray(fc.backupServerUrls)) {
+              persistFailoverConfig(
+                fc.backupServerUrls.map((u) => String(u)),
+                Number(fc.failoverDelayMs || failoverDelayMs),
+                Number(fc.primaryDwellMs || primaryDwellMs)
+              );
+              if (currentServerIdx > 0) startPrimaryProbeIfOnBackup();
+            }
+          }
           if (typeof msg.accessCode === 'string' && msg.accessCode) {
             const saved = saveAccessCode(msg.accessCode);
             if (saved) currentAccessCode = saved;
+          }
+          // Phase 3: clear rollback watchdog on successful auth or report prior rollback
+          if (rollbackWatchdog) {
+            clearTimeout(rollbackWatchdog);
+            rollbackWatchdog = null;
+          }
+          const postAuthUpdState = readUpdateState();
+          if (postAuthUpdState?.status === 'verifying') {
+            writeUpdateState(null);
+            ws.send(JSON.stringify({
+              type: 'agent:update_status',
+              status: 'ok',
+              targetVersion: AGENT_VERSION,
+              message: `Atualizado de v${postAuthUpdState.fromVersion} para v${AGENT_VERSION} e autenticado com sucesso.`,
+            }));
+          } else if (postAuthUpdState?.status === 'rollback') {
+            writeUpdateState(null);
+            ws.send(JSON.stringify({
+              type: 'agent:update_status',
+              status: 'rollback',
+              targetVersion: postAuthUpdState.toVersion,
+              message: postAuthUpdState.reason || `Rollback automático para v${AGENT_VERSION}.`,
+            }));
           }
           updateTrayState(activeStream ? 'session' : 'online', lastTrayAdmin);
           let hbTick = 0;
@@ -6647,11 +8656,17 @@ async function startSilentAgent(): Promise<void> {
             }
             void getActiveWindowsUserAsync().then((activeUser) => {
               if (ws.readyState !== WebSocket.OPEN) return;
+              const disk = getCachedDiskStats();
               ws.send(
                 JSON.stringify({
                   type: 'agent:heartbeat',
                   hostname: os.hostname(),
                   localIp: getLocalIp(),
+                  macAddress: getPrimaryMacAddress(),
+                  freeDiskGb: disk?.freeDiskGb ?? null,
+                  totalDiskGb: disk?.totalDiskGb ?? null,
+                  diskUsedPct: disk?.diskUsedPct ?? null,
+                  uptimeSec: Math.floor(os.uptime()),
                   windowsUser: activeUser,
                   agentVersion: AGENT_VERSION,
                   monitors,
@@ -6683,12 +8698,13 @@ async function startSilentAgent(): Promise<void> {
           activeMonitorIndex = Number(msg.monitorIndex || 0);
           activeQuality = (msg.quality as QualityPreset) || 'balanced';
           allowDirtyFrames = typeof msg.allowDirty === 'boolean' ? msg.allowDirty : true;
+          hideRemoteCursor = Boolean(msg.hideRemoteCursor);
           multiAdminActive = Boolean(msg.multiAdmin);
           if (multiAdminActive) closeDirectSession();
           const requireConsent = Boolean(msg.requireConsent);
           const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
           const adminName = typeof msg.adminName === 'string' ? msg.adminName : 'Administrador';
-          logAgent('INFO', `Session attach received (admin=${adminName}, monitor=${activeMonitorIndex}, quality=${activeQuality}, allowDirty=${allowDirtyFrames}, consent=${requireConsent}, multiAdmin=${multiAdminActive})`);
+          logAgent('INFO', `Session attach received (admin=${adminName}, monitor=${activeMonitorIndex}, quality=${activeQuality}, allowDirty=${allowDirtyFrames}, hideCursor=${hideRemoteCursor}, consent=${requireConsent}, multiAdmin=${multiAdminActive})`);
 
           const startActiveStreaming = () => {
             inFlightFrames = 0;
@@ -6785,6 +8801,81 @@ async function startSilentAgent(): Promise<void> {
           updateTrayState('online');
           if (streamTimer) clearTimeout(streamTimer);
           streamTimer = null;
+          if (pendingUpdatePayload) {
+            const queued = pendingUpdatePayload;
+            pendingUpdatePayload = null;
+            setTimeout(() => {
+              if (!activeStream && ws.readyState === WebSocket.OPEN) {
+                void applyPendingAgentUpdate(ws, queued);
+              } else {
+                pendingUpdatePayload = queued;
+              }
+            }, 1500);
+          }
+          break;
+        }
+
+        case 'server:update_agent': {
+          void applyPendingAgentUpdate(ws, msg);
+          break;
+        }
+
+        case 'server:failover_config': {
+          const backups = Array.isArray(msg.backupServerUrls)
+            ? msg.backupServerUrls.map((u) => String(u))
+            : [];
+          persistFailoverConfig(
+            backups,
+            Number(msg.failoverDelayMs || failoverDelayMs),
+            Number(msg.primaryDwellMs || primaryDwellMs)
+          );
+          logAgent('INFO', `[failover] Updated backup server list (${backups.length} entries)`);
+          if (currentServerIdx > 0) startPrimaryProbeIfOnBackup();
+          break;
+        }
+
+        case 'server:send_wol': {
+          const targetMac = String(msg.macAddress || '');
+          const broadcastAddr = typeof msg.broadcastIp === 'string' && msg.broadcastIp ? msg.broadcastIp : '255.255.255.255';
+          void sendWolMagicPacketLocal(targetMac, broadcastAddr).then((ok) => {
+            logAgent('INFO', `[wol] Sent magic packet for ${targetMac} via ${broadcastAddr} ok=${ok}`);
+          });
+          break;
+        }
+
+        case 'server:playbook_run': {
+          const runId = String(msg.runId || '');
+          const script = String(msg.script || '');
+          const timeoutMs = Math.max(5_000, Math.min(600_000, Number(msg.timeoutSec || 60) * 1000));
+          if (!runId || !script) break;
+          if (process.platform !== 'win32') {
+            ws.send(JSON.stringify({
+              type: 'agent:playbook_result',
+              runId,
+              status: 'error',
+              outputSummary: 'Playbooks PowerShell requerem estação Windows.',
+            }));
+            break;
+          }
+          const encodedCmd = Buffer.from(script, 'utf16le').toString('base64');
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCmd],
+            { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
+            (err, stdout, stderr) => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              const combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`.trim().slice(0, 1000);
+              const isTimeout = Boolean((err as { killed?: boolean } | null)?.killed);
+              ws.send(
+                JSON.stringify({
+                  type: 'agent:playbook_result',
+                  runId,
+                  status: err ? (isTimeout ? 'timeout' : 'error') : 'ok',
+                  outputSummary: combined || (err ? err.message : 'Concluído com sucesso.'),
+                })
+              );
+            }
+          );
           break;
         }
 

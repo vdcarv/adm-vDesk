@@ -17,6 +17,7 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
+  MousePointer2,
   PhoneOff,
   Power,
   RefreshCw,
@@ -43,6 +44,7 @@ import type {
   RemoteProcessEntry,
   RemoteProcessListResult,
   RemoteTerminalResult,
+  SessionStreamStats,
   SpecialKeyCombo,
 } from '../../shared/protocol.ts';
 import { VDeskIconMark } from './VDeskLogo.tsx';
@@ -69,6 +71,7 @@ interface RemoteSessionViewProps {
   consentPending?: boolean;
   latestFrame: FramePayload | null;
   sessionRttMs?: number | null;
+  sessionStreamStats?: SessionStreamStats | null;
   onRegisterFrameHandler?: (handler: ((pkt: BinaryFramePacket) => void) | null) => void;
   onFrameAck?: (machineId: string, ts: number, congested?: boolean) => void;
   onRequestKeyframe?: (machineId: string) => void;
@@ -79,7 +82,7 @@ interface RemoteSessionViewProps {
   terminalResults: RemoteTerminalResult[];
   processListResult: RemoteProcessListResult | null;
   onSendInput: (event: RemoteInputEvent) => void;
-  onUpdateConfig: (monitorIndex: number, quality: QualityPreset) => void;
+  onUpdateConfig: (monitorIndex: number, quality: QualityPreset, hideRemoteCursor?: boolean) => void;
   onToggleLock: (shouldLock: boolean) => void;
   onPowerAction: (action: Extract<BatchActionType, 'reboot_os' | 'shutdown_os'>) => void;
   onRequestFsList: (path?: string) => void;
@@ -105,6 +108,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   consentPending = false,
   latestFrame,
   sessionRttMs = null,
+  sessionStreamStats = null,
   onRegisterFrameHandler,
   onFrameAck,
   onRequestKeyframe,
@@ -132,6 +136,10 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportWrapRef = useRef<HTMLDivElement>(null);
   const screenCanvasRef = useRef<HTMLCanvasElement>(null);
+  const localCursorRef = useRef<HTMLDivElement>(null);
+  const localCursorPosRef = useRef<{ normX: number; normY: number; visible: boolean }>({ normX: 0.5, normY: 0.5, visible: false });
+  const trailingMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMoveCoordsRef = useRef<{ x: number; y: number; monitorIndex: number } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const terminalEndRef = useRef<HTMLDivElement>(null);
   const lastMoveSentRef = useRef<number>(0);
@@ -152,6 +160,7 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeTool, setActiveTool] = useState<ToolDrawerTab>('none');
   const [inputEnabled, setInputEnabled] = useState(true);
+  const [predictiveCursorEnabled, setPredictiveCursorEnabled] = useState(true);
   const [hasVideoFrame, setHasVideoFrame] = useState(false);
   const [indicatorReplayKey, setIndicatorReplayKey] = useState(0);
   const wasConsentPendingRef = useRef(consentPending);
@@ -476,6 +485,53 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     }
   };
 
+  // Agent can explicitly report cursorHidden: false (e.g., PowerShell fallback).
+  // Degrade gracefully to embedded cursor so we never show a duplicate cursor.
+  const remoteCursorConfirmedEmbedded = sessionStreamStats?.cursorHidden === false;
+  const predictiveCursorActive =
+    predictiveCursorEnabled && inputEnabled && hasVideoFrame && !remoteCursorConfirmedEmbedded;
+
+  const positionLocalCursorFromNorm = React.useCallback((normX: number, normY: number, visible: boolean) => {
+    const el = localCursorRef.current;
+    const canvas = screenCanvasRef.current;
+    const wrap = viewportWrapRef.current;
+    if (!el || !canvas || !wrap) return;
+    if (!visible) {
+      el.style.opacity = '0';
+      return;
+    }
+    const cRect = canvas.getBoundingClientRect();
+    const wRect = wrap.getBoundingClientRect();
+    if (cRect.width <= 0 || cRect.height <= 0) return;
+    const left = cRect.left - wRect.left + wrap.scrollLeft + normX * cRect.width;
+    const top = cRect.top - wRect.top + wrap.scrollTop + normY * cRect.height;
+    el.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    el.style.opacity = '1';
+  }, []);
+
+  useEffect(() => {
+    const syncCursor = () => {
+      const st = localCursorPosRef.current;
+      positionLocalCursorFromNorm(st.normX, st.normY, st.visible && predictiveCursorActive);
+    };
+    window.addEventListener('resize', syncCursor);
+    return () => {
+      window.removeEventListener('resize', syncCursor);
+      if (trailingMoveTimerRef.current) {
+        clearTimeout(trailingMoveTimerRef.current);
+        trailingMoveTimerRef.current = null;
+      }
+    };
+  }, [positionLocalCursorFromNorm, predictiveCursorActive]);
+
+  const handleTogglePredictiveCursor = () => {
+    setPredictiveCursorEnabled((prev) => {
+      const next = !prev;
+      onUpdateConfig(monitorIndexRef.current, quality, next && inputEnabled);
+      return next;
+    });
+  };
+
   const handleMonitorChange = (idx: number) => {
     monitorIndexRef.current = idx;
     setMonitorIndex(idx);
@@ -483,12 +539,12 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
     canvasSyncedRef.current = false;
     lastFrameAtRef.current = 0;
     sessionAttachedAtRef.current = Date.now();
-    onUpdateConfig(idx, quality);
+    onUpdateConfig(idx, quality, predictiveCursorEnabled && inputEnabled);
   };
 
   const handleQualityChange = (q: QualityPreset) => {
     setQuality(q);
-    onUpdateConfig(monitorIndexRef.current, q);
+    onUpdateConfig(monitorIndexRef.current, q, predictiveCursorEnabled && inputEnabled);
   };
 
   const getNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -506,12 +562,41 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { x, y } = getNormalizedCoords(e);
+    localCursorPosRef.current = { normX: x, normY: y, visible: true };
+    if (predictiveCursorActive) {
+      positionLocalCursorFromNorm(x, y, true);
+    }
     if (!inputEnabled) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 24) return;
+    if (now - lastMoveSentRef.current < 24) {
+      // Queue trailing coordinate so stopping the mouse always converges exactly with the remote cursor
+      pendingMoveCoordsRef.current = { x, y, monitorIndex: monitorIndexRef.current };
+      if (!trailingMoveTimerRef.current) {
+        trailingMoveTimerRef.current = setTimeout(() => {
+          trailingMoveTimerRef.current = null;
+          const last = pendingMoveCoordsRef.current;
+          pendingMoveCoordsRef.current = null;
+          if (last) {
+            lastMoveSentRef.current = performance.now();
+            onSendInput({ type: 'mousemove', x: last.x, y: last.y, monitorIndex: last.monitorIndex });
+          }
+        }, 28);
+      }
+      return;
+    }
+    if (trailingMoveTimerRef.current) {
+      clearTimeout(trailingMoveTimerRef.current);
+      trailingMoveTimerRef.current = null;
+      pendingMoveCoordsRef.current = null;
+    }
     lastMoveSentRef.current = now;
-    const { x, y } = getNormalizedCoords(e);
     onSendInput({ type: 'mousemove', x, y, monitorIndex: monitorIndexRef.current });
+  };
+
+  const handleMouseLeaveCanvas = () => {
+    localCursorPosRef.current.visible = false;
+    positionLocalCursorFromNorm(0, 0, false);
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -667,6 +752,32 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
                   · <span className="font-mono tabular-nums text-[#D1D5DB]">{sessionRttMs} ms</span>
                 </>
               )}
+              {(sessionStreamStats?.captureEngine || machine.captureEngine) && (
+                <>
+                  {' '}
+                  ·{' '}
+                  <span
+                    className={`font-mono font-semibold uppercase ${
+                      (sessionStreamStats?.captureEngine || machine.captureEngine) === 'dxgi'
+                        ? 'text-[#34D399]'
+                        : 'text-[#FBBF24]'
+                    }`}
+                    title={
+                      (sessionStreamStats?.fallbackReason || machine.captureFallbackReason)
+                        ? `Fallback: ${sessionStreamStats?.fallbackReason || machine.captureFallbackReason}`
+                        : 'Modo de captura ativo'
+                    }
+                  >
+                    {sessionStreamStats?.captureEngine || machine.captureEngine}
+                  </span>
+                  {typeof (sessionStreamStats?.rawCapMs ?? sessionStreamStats?.avgCapMs ?? machine.captureMs) === 'number' && (
+                    <span className="font-mono tabular-nums text-[#D1D5DB]">
+                      {' '}
+                      {Math.round((sessionStreamStats?.rawCapMs ?? sessionStreamStats?.avgCapMs ?? machine.captureMs ?? 0) * 10) / 10}ms
+                    </span>
+                  )}
+                </>
+              )}
             </p>
           </div>
         </div>
@@ -711,7 +822,13 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           </button>
 
           <button
-            onClick={() => setInputEnabled((v) => !v)}
+            onClick={() =>
+              setInputEnabled((v) => {
+                const next = !v;
+                onUpdateConfig(monitorIndexRef.current, quality, next && predictiveCursorEnabled);
+                return next;
+              })
+            }
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
               inputEnabled
                 ? 'bg-[#1A1E27] hover:bg-[#232836] border-[#2D3342] text-[#F3F4F6]'
@@ -721,6 +838,27 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
           >
             <Keyboard className="w-3.5 h-3.5" />
             <span>{inputEnabled ? 'Controle On' : 'Somente Ver'}</span>
+          </button>
+
+          <button
+            onClick={handleTogglePredictiveCursor}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+              predictiveCursorEnabled
+                ? remoteCursorConfirmedEmbedded
+                  ? 'bg-[#1A1E27] border-[#F59E0B]/60 text-[#FBBF24]'
+                  : 'bg-[#10B981]/15 border-[#10B981]/60 text-[#34D399]'
+                : 'bg-[#1A1E27] hover:bg-[#232836] border-[#2D3342] text-[#9CA3AF]'
+            }`}
+            title={
+              remoteCursorConfirmedEmbedded
+                ? 'Cursor local indisponível neste modo de captura (usando cursor remoto)'
+                : predictiveCursorEnabled
+                  ? 'Cursor preditivo local ativo (zero delay visual)'
+                  : 'Ativar cursor preditivo local'
+            }
+          >
+            <MousePointer2 className="w-3.5 h-3.5" />
+            <span>Cursor Local</span>
           </button>
 
           <button
@@ -830,13 +968,30 @@ export const RemoteSessionView: React.FC<RemoteSessionViewProps> = ({
             tabIndex={0}
             onContextMenu={(e) => e.preventDefault()}
             onMouseMove={handleMouseMove}
+            onMouseLeave={handleMouseLeaveCanvas}
             onMouseDown={handleMouseDown}
             onMouseUp={handleMouseUp}
             onWheel={handleWheel}
-            className={`border border-[#262B36] rounded-md shadow-2xl outline-none cursor-default ${
-              hasVideoFrame ? '' : 'hidden'
-            }`}
+            className={`border border-[#262B36] rounded-md shadow-2xl outline-none ${
+              predictiveCursorActive ? 'cursor-none' : 'cursor-default'
+            } ${hasVideoFrame ? '' : 'hidden'}`}
           />
+          <div
+            ref={localCursorRef}
+            aria-hidden="true"
+            className="absolute top-0 left-0 pointer-events-none z-40 transition-none"
+            style={{ opacity: 0, willChange: 'transform' }}
+          >
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+              <path
+                d="M2 1.5L16.5 9.2L9.8 11.1L7.3 17.5L2 1.5Z"
+                fill="#FFFFFF"
+                stroke="#05130D"
+                strokeWidth="1.5"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
           <RemoteSessionIndicator
             hasVideoFrame={hasVideoFrame}
             replayKey={indicatorReplayKey}

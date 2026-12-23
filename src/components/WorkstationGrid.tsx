@@ -14,9 +14,18 @@ import {
   Plus,
   Shield,
   Copy,
+  Download,
   Hash,
 } from 'lucide-react';
-import type { BatchActionType, GroupRecord, MachineRecord } from '../../shared/protocol.ts';
+import type {
+  AgentUpdateWindowConfig,
+  AlertRecord,
+  AlertRuleConfig,
+  BatchActionType,
+  FailoverConfig,
+  GroupRecord,
+  MachineRecord,
+} from '../../shared/protocol.ts';
 
 function formatAccessCode(code?: string): string {
   const digits = String(code || '').replace(/\D+/g, '');
@@ -30,6 +39,20 @@ interface WorkstationGridProps {
   mode: 'grid' | 'inventory';
   machines: MachineRecord[];
   groups: GroupRecord[];
+  latestAgentVersion?: string;
+  updateWindow?: AgentUpdateWindowConfig;
+  onTriggerAgentUpdate?: (params: {
+    machineIds?: string[];
+    groupName?: string;
+    forceOutsideWindow?: boolean;
+  }) => Promise<void>;
+  onSaveUpdateWindow?: (cfg: AgentUpdateWindowConfig) => Promise<void>;
+  failoverConfig?: FailoverConfig;
+  onSaveFailoverConfig?: (cfg: FailoverConfig) => Promise<string | null>;
+  alerts?: AlertRecord[];
+  alertRules?: AlertRuleConfig;
+  onSaveAlertRules?: (rules: AlertRuleConfig) => Promise<void>;
+  onWakeMachine?: (machineId: string) => Promise<{ ok: boolean; message: string }>;
   onConnectMachine: (machine: MachineRecord, requireConsent?: boolean) => void;
   onConnectByAccessCode: (rawCode: string, requireConsent?: boolean) => Promise<string | null>;
   onBatchAction: (machineIds: string[], action: BatchActionType, message?: string) => void;
@@ -41,10 +64,39 @@ interface WorkstationGridProps {
   onNavigateToDeployment: () => void;
 }
 
+function compareAgentSemver(a: string, b: string): number {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+  }
+  return 0;
+}
+
+const UPDATE_STATUS_LABELS: Record<string, { label: string; color: string }> = {
+  pending: { label: 'pendente', color: 'text-[#FCD34D]' },
+  downloading: { label: 'baixando', color: 'text-[#60A5FA]' },
+  applying: { label: 'aplicando', color: 'text-[#A78BFA]' },
+  ok: { label: 'ok', color: 'text-[#34D399]' },
+  rollback: { label: 'rollback', color: 'text-[#FCA5A5]' },
+  failed: { label: 'falha', color: 'text-[#FCA5A5]' },
+};
+
 export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
   mode,
   machines,
   groups,
+  latestAgentVersion = '',
+  updateWindow,
+  onTriggerAgentUpdate,
+  onSaveUpdateWindow,
+  failoverConfig,
+  onSaveFailoverConfig,
+  alerts = [],
+  alertRules,
+  onSaveAlertRules,
+  onWakeMachine,
   onConnectMachine,
   onConnectByAccessCode,
   onBatchAction,
@@ -59,6 +111,12 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [broadcastText, setBroadcastText] = useState('');
   const [showBroadcastBox, setShowBroadcastBox] = useState(false);
+  const [showFailoverBox, setShowFailoverBox] = useState(false);
+  const [failoverUrlsInput, setFailoverUrlsInput] = useState('');
+  const [failoverDelaySec, setFailoverDelaySec] = useState(30);
+  const [failoverDwellSec, setFailoverDwellSec] = useState(60);
+  const [failoverFeedback, setFailoverFeedback] = useState<string | null>(null);
+  const [wolFeedback, setWolFeedback] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState('');
@@ -511,6 +569,207 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
         </div>
       ) : (
         /* High-Density Inventory Table */
+        <div className="space-y-3">
+          {latestAgentVersion && onTriggerAgentUpdate && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#13161D] border border-[#222733] rounded-xl text-xs">
+              <div className="flex flex-wrap items-center gap-3 text-[#9CA3AF]">
+                <span>
+                  Agente atual: <strong className="font-mono text-[#34D399]">v{latestAgentVersion}</strong>
+                </span>
+                {updateWindow && onSaveUpdateWindow && (
+                  <div className="flex items-center gap-2 border-l border-[#222733] pl-3">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={updateWindow.enabled}
+                        onChange={(e) =>
+                          void onSaveUpdateWindow({ ...updateWindow, enabled: e.target.checked })
+                        }
+                        className="accent-[#10B981] cursor-pointer"
+                      />
+                      <span>Janela de manutenção:</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={updateWindow.startHour}
+                      onChange={(e) =>
+                        void onSaveUpdateWindow({
+                          ...updateWindow,
+                          startHour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
+                        })
+                      }
+                      aria-label="Hora inicial"
+                      className="w-12 px-1.5 py-0.5 bg-[#0C0E13] border border-[#2D3342] rounded text-[#F3F4F6] font-mono text-center"
+                    />
+                    <span>h –</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={updateWindow.endHour}
+                      onChange={(e) =>
+                        void onSaveUpdateWindow({
+                          ...updateWindow,
+                          endHour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
+                        })
+                      }
+                      aria-label="Hora final"
+                      className="w-12 px-1.5 py-0.5 bg-[#0C0E13] border border-[#2D3342] rounded text-[#F3F4F6] font-mono text-center"
+                    />
+                    <span>h</span>
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {selectedGroup !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void onTriggerAgentUpdate({ groupName: selectedGroup, forceOutsideWindow: true })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1B1F29] hover:bg-[#232836] border border-[#2D3342] text-[#F3F4F6] font-medium rounded-lg cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#34D399]" />
+                    <span>Atualizar grupo</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void onTriggerAgentUpdate({ forceOutsideWindow: true })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#10B981]/15 hover:bg-[#10B981]/25 border border-[#10B981]/50 text-[#34D399] font-semibold rounded-lg cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Atualizar desatualizadas</span>
+                </button>
+                {onSaveFailoverConfig && failoverConfig && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showFailoverBox) {
+                        setFailoverUrlsInput(failoverConfig.backupServerUrls.join('\n'));
+                        setFailoverDelaySec(Math.round(failoverConfig.failoverDelayMs / 1000));
+                        setFailoverDwellSec(Math.round(failoverConfig.primaryDwellMs / 1000));
+                        setFailoverFeedback(null);
+                      }
+                      setShowFailoverBox((v) => !v);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1B1F29] hover:bg-[#232836] border border-[#2D3342] text-[#D1D5DB] font-medium rounded-lg cursor-pointer"
+                  >
+                    <Shield className="w-3.5 h-3.5 text-[#FBBF24]" />
+                    <span>Failover ({failoverConfig.backupServerUrls.length})</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {showFailoverBox && onSaveFailoverConfig && (
+            <div className="px-4 py-3 bg-[#13161D] border border-[#222733] rounded-xl text-xs space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#F3F4F6]">Servidores reserva (failover ordenado)</span>
+                <button
+                  type="button"
+                  onClick={() => setShowFailoverBox(false)}
+                  className="text-[#6B7280] hover:text-[#F3F4F6] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <textarea
+                rows={2}
+                value={failoverUrlsInput}
+                onChange={(e) => setFailoverUrlsInput(e.target.value)}
+                placeholder="wss://backup.exemplo.duckdns.org/ws/agent (um por linha)"
+                className="w-full px-3 py-2 bg-[#0C0E13] border border-[#2D3342] rounded-lg text-[#F3F4F6] font-mono text-xs"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-[#9CA3AF]">
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Trocar após (s):</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={600}
+                      value={failoverDelaySec}
+                      onChange={(e) => setFailoverDelaySec(Math.max(5, Number(e.target.value) || 30))}
+                      className="w-16 px-2 py-1 bg-[#0C0E13] border border-[#2D3342] rounded text-[#F3F4F6] font-mono"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Retornar ao primário estável por (s):</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={900}
+                      value={failoverDwellSec}
+                      onChange={(e) => setFailoverDwellSec(Math.max(5, Number(e.target.value) || 60))}
+                      className="w-16 px-2 py-1 bg-[#0C0E13] border border-[#2D3342] rounded text-[#F3F4F6] font-mono"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const urls = failoverUrlsInput
+                      .split(/\r?\n|,/)
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    const err = await onSaveFailoverConfig({
+                      backupServerUrls: urls,
+                      failoverDelayMs: failoverDelaySec * 1000,
+                      primaryDwellMs: failoverDwellSec * 1000,
+                    });
+                    setFailoverFeedback(err || 'Configuração de failover salva e enviada às estações online.');
+                  }}
+                  className="px-3 py-1.5 bg-[#10B981]/20 hover:bg-[#10B981]/30 border border-[#10B981]/50 text-[#34D399] font-semibold rounded-lg cursor-pointer"
+                >
+                  Salvar failover
+                </button>
+              </div>
+              {failoverFeedback && (
+                <p className="text-[11px] text-[#34D399]">{failoverFeedback}</p>
+              )}
+            </div>
+          )}
+
+          {alerts.length > 0 && (
+            <div className="px-4 py-2.5 bg-[#1D1610] border border-[#78350F] rounded-xl text-xs space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#FCD34D]">
+                  Alertas ativos ({alerts.length})
+                </span>
+                {alertRules && onSaveAlertRules && (
+                  <span className="text-[11px] text-[#9CA3AF]">
+                    Offline ≥ {alertRules.offlineMinutes}m · Disco ≥ {alertRules.diskPctThreshold}%
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#FDE68A]">
+                {alerts.slice(0, 6).map((a) => (
+                  <span key={a.id} className={a.severity === 'critical' ? 'text-[#FCA5A5] font-medium' : ''}>
+                    <strong>{a.machineHostname}:</strong> {a.message}
+                  </span>
+                ))}
+                {alerts.length > 6 && <span className="text-[#9CA3AF]">+{alerts.length - 6} mais</span>}
+              </div>
+            </div>
+          )}
+
+          {wolFeedback && (
+            <div className="flex items-center justify-between px-4 py-2 bg-[#13161D] border border-[#2D3342] rounded-lg text-xs text-[#D1D5DB]">
+              <span>{wolFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setWolFeedback(null)}
+                className="text-[#6B7280] hover:text-[#F3F4F6] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
         <div className="bg-[#13161D] border border-[#222733] rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -539,6 +798,7 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
                   <th className="py-3 px-4">Usuário Windows</th>
                   <th className="py-3 px-4">Setor</th>
                   <th className="py-3 px-4">IP / Sistema</th>
+                  <th className="py-3 px-4">Agente</th>
                   <th className="py-3 px-4 text-right">Monitores</th>
                   <th className="py-3 px-4">Permissão</th>
                   <th className="py-3 px-4">Status</th>
@@ -620,6 +880,63 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
                       </td>
                       <td className="py-2.5 px-4 text-xs text-[#9CA3AF]">
                         <span className="font-mono">{m.ipAddress}</span> · {m.os}
+                        {typeof m.diskUsedPct === 'number' && (
+                          <span
+                            className={`ml-2 font-mono ${
+                              m.diskUsedPct >= 95
+                                ? 'text-[#FCA5A5] font-semibold'
+                                : m.diskUsedPct >= 85
+                                  ? 'text-[#FBBF24] font-semibold'
+                                  : 'text-[#6B7280]'
+                            }`}
+                            title={typeof m.freeDiskGb === 'number' ? `${m.freeDiskGb.toFixed(1)} GB livres` : ''}
+                          >
+                            · Disco {Math.round(m.diskUsedPct)}%
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 text-xs whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`font-mono ${
+                              latestAgentVersion && compareAgentSemver(m.agentVersion, latestAgentVersion) < 0
+                                ? 'text-[#FBBF24]'
+                                : 'text-[#D1D5DB]'
+                            }`}
+                          >
+                            v{m.agentVersion}
+                          </span>
+                          {m.updateStatus && m.updateStatus !== 'idle' && UPDATE_STATUS_LABELS[m.updateStatus] && (
+                            <span
+                              className={`text-[11px] font-medium ${UPDATE_STATUS_LABELS[m.updateStatus].color}`}
+                              title={m.updateMessage || ''}
+                            >
+                              ({UPDATE_STATUS_LABELS[m.updateStatus].label})
+                            </span>
+                          )}
+                          {m.serverRole === 'backup' && (
+                            <span
+                              className="text-[11px] font-semibold text-[#FBBF24]"
+                              title={`Conectada ao servidor reserva: ${m.connectedServerUrl || ''}`}
+                            >
+                              Reserva
+                            </span>
+                          )}
+                          {onTriggerAgentUpdate &&
+                            latestAgentVersion &&
+                            compareAgentSemver(m.agentVersion, latestAgentVersion) < 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onTriggerAgentUpdate({ machineIds: [m.id], forceOutsideWindow: true })
+                                }
+                                title={`Atualizar para v${latestAgentVersion}`}
+                                className="px-1.5 py-0.5 text-[11px] font-semibold text-[#34D399] bg-[#10B981]/15 hover:bg-[#10B981]/25 rounded cursor-pointer"
+                              >
+                                Atualizar
+                              </button>
+                            )}
+                        </div>
                       </td>
                       <td className="py-2.5 px-4 text-xs text-[#D1D5DB] text-right font-mono tabular-nums">
                         {m.monitors.length || 1}
@@ -680,6 +997,19 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
                                   <span>{m.locked ? 'Desbloquear' : 'Bloquear'}</span>
                                 </button>
                               )}
+                              {!isOnline && onWakeMachine && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const r = await onWakeMachine(m.id);
+                                    setWolFeedback(`${m.hostname}: ${r.message}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#1B1F29] hover:bg-[#232836] border border-[#2D3342] text-[#34D399] rounded-lg cursor-pointer whitespace-nowrap"
+                                  title="Enviar pacote Wake-on-LAN para ligar a estação"
+                                >
+                                  <span>Ligar</span>
+                                </button>
+                              )}
                               {!isOnline && (
                                 <button
                                   onClick={() => void onDeleteMachine(m.id)}
@@ -707,6 +1037,7 @@ export const WorkstationGrid: React.FC<WorkstationGridProps> = ({
               </tbody>
             </table>
           </div>
+        </div>
         </div>
       )}
     </div>

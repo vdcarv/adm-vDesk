@@ -20,6 +20,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [passcode, setPasscode] = useState('');
+  const [pending2faToken, setPending2faToken] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -29,6 +31,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setSubmitting(true);
 
     try {
+      if (pending2faToken) {
+        const res = await fetch('/api/auth/2fa/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pendingToken: pending2faToken, code: totpCode }),
+        });
+        const data = (await res.json()) as { token?: string; admin?: AdminUser; error?: string };
+        if (!res.ok || !data.token || !data.admin) {
+          setError(data.error || 'Código de verificação inválido.');
+          return;
+        }
+        onAuthenticated(data.token, data.admin);
+        return;
+      }
+
       const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
       const body = needsSetup
         ? { name, email, password, ...(setupRequiresPasscode ? { passcode } : {}) }
@@ -38,7 +55,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = (await res.json()) as { token?: string; admin?: AdminUser; error?: string };
+      const data = (await res.json()) as {
+        token?: string;
+        admin?: AdminUser;
+        requires2fa?: boolean;
+        pendingToken?: string;
+        error?: string;
+      };
+      if (res.ok && data.requires2fa && data.pendingToken) {
+        setPending2faToken(data.pendingToken);
+        setTotpCode('');
+        return;
+      }
       if (!res.ok || !data.token || !data.admin) {
         setError(data.error || 'Falha na autenticação.');
         return;
@@ -113,72 +141,105 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             </p>
 
             <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-              {needsSetup && (
-                <div>
-                  <label htmlFor="admin-name" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
-                    Nome completo
-                  </label>
-                  <input
-                    id="admin-name"
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Ex.: Carlos Eduardo — TI"
-                    className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
-                  />
-                </div>
-              )}
+              {pending2faToken ? (
+                <>
+                  <div>
+                    <label htmlFor="admin-totp" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
+                      Código do autenticador (6 dígitos) ou código de recuperação
+                    </label>
+                    <input
+                      id="admin-totp"
+                      type="text"
+                      required
+                      autoFocus
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="123456 ou ABCDE-12345"
+                      className="w-full px-3.5 py-2.5 text-sm font-mono tracking-widest bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPending2faToken(null);
+                      setTotpCode('');
+                      setError(null);
+                    }}
+                    className="text-xs text-[#9CA3AF] hover:text-[#F3F4F6] cursor-pointer"
+                  >
+                    Voltar para e-mail e senha
+                  </button>
+                </>
+              ) : (
+                <>
+                  {needsSetup && (
+                    <div>
+                      <label htmlFor="admin-name" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
+                        Nome completo
+                      </label>
+                      <input
+                        id="admin-name"
+                        type="text"
+                        required
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="Ex.: Carlos Eduardo — TI"
+                        className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
+                      />
+                    </div>
+                  )}
 
-              <div>
-                <label htmlFor="admin-email" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
-                  E-mail corporativo
-                </label>
-                <input
-                  id="admin-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="ti@empresa.com.br"
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
-                />
-              </div>
+                  <div>
+                    <label htmlFor="admin-email" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
+                      E-mail corporativo
+                    </label>
+                    <input
+                      id="admin-email"
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="ti@empresa.com.br"
+                      className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
+                    />
+                  </div>
 
-              <div>
-                <label htmlFor="admin-password" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
-                  Senha {needsSetup ? '(mínimo 8 caracteres)' : ''}
-                </label>
-                <input
-                  id="admin-password"
-                  type="password"
-                  required
-                  minLength={needsSetup ? 8 : 1}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
-                />
-              </div>
+                  <div>
+                    <label htmlFor="admin-password" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
+                      Senha {needsSetup ? '(mínimo 8 caracteres)' : ''}
+                    </label>
+                    <input
+                      id="admin-password"
+                      type="password"
+                      required
+                      minLength={needsSetup ? 8 : 1}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••••••"
+                      className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
+                    />
+                  </div>
 
-              {needsSetup && setupRequiresPasscode && (
-                <div>
-                  <label htmlFor="admin-passcode" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
-                    Código de autorização inicial (ADMIN_PASSCODE)
-                  </label>
-                  <input
-                    id="admin-passcode"
-                    type="password"
-                    required
-                    value={passcode}
-                    onChange={(e) => setPasscode(e.target.value)}
-                    placeholder="Informe o ADMIN_PASSCODE do servidor"
-                    className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
-                  />
-                  <p className="text-[11px] text-[#9CA3AF] mt-1">
-                    Exigido apenas na criação do primeiro administrador para proteger o servidor público.
-                  </p>
-                </div>
+                  {needsSetup && setupRequiresPasscode && (
+                    <div>
+                      <label htmlFor="admin-passcode" className="block text-xs font-semibold text-[#D1D5DB] mb-1.5">
+                        Código de autorização inicial (ADMIN_PASSCODE)
+                      </label>
+                      <input
+                        id="admin-passcode"
+                        type="password"
+                        required
+                        value={passcode}
+                        onChange={(e) => setPasscode(e.target.value)}
+                        placeholder="Informe o ADMIN_PASSCODE do servidor"
+                        className="w-full px-3.5 py-2.5 text-sm bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#10B981]/25 focus:border-[#10B981]"
+                      />
+                      <p className="text-[11px] text-[#9CA3AF] mt-1">
+                        Exigido apenas na criação do primeiro administrador para proteger o servidor público.
+                      </p>
+                    </div>
+                  )}
+                </>
               )}
 
               {error && (
@@ -192,7 +253,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 disabled={submitting}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-[#05130D] bg-[#10B981] hover:bg-[#34D399] disabled:opacity-60 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
-                <span>{submitting ? 'Validando...' : needsSetup ? 'Criar Administrador e Entrar' : 'Acessar Painel'}</span>
+                <span>
+                  {submitting
+                    ? 'Validando...'
+                    : pending2faToken
+                      ? 'Confirmar código 2FA'
+                      : needsSetup
+                        ? 'Criar Administrador e Entrar'
+                        : 'Acessar Painel'}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>

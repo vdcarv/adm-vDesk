@@ -1,6 +1,7 @@
 import esbuild from 'esbuild';
 import fs from 'fs';
 import path from 'path';
+import { getFailoverConfig } from './failover.ts';
 
 let cachedBundle: string | null = null;
 
@@ -46,6 +47,12 @@ export function buildSelfContainedBatInstaller(params: {
   };
   if (params.enrollmentKey) {
     agentConfig.enrollmentKey = params.enrollmentKey;
+  }
+  const failoverCfg = getFailoverConfig();
+  if (failoverCfg.backupServerUrls.length > 0) {
+    agentConfig.backupServerUrls = failoverCfg.backupServerUrls;
+    agentConfig.failoverDelayMs = failoverCfg.failoverDelayMs;
+    agentConfig.primaryDwellMs = failoverCfg.primaryDwellMs;
   }
 
   const payload = {
