@@ -1,6 +1,7 @@
 param(
   [string]$ServerUrl = "",
-  [string]$GroupName = "Matriz — Administrativo"
+  [string]$GroupName = "Matriz — Administrativo",
+  [string]$EnrollmentKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,11 +10,15 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 Copy-Item -Path "$PSScriptRoot\..\*" -Destination $InstallDir -Recurse -Force
 
-$Config = @{
+$ConfigMap = @{
   serverUrl = $ServerUrl
   groupName = $GroupName
   thumbnailIntervalMs = 10000
-} | ConvertTo-Json
+}
+if (-not [string]::IsNullOrWhiteSpace($EnrollmentKey)) {
+  $ConfigMap.enrollmentKey = $EnrollmentKey
+}
+$Config = $ConfigMap | ConvertTo-Json
 
 Set-Content -Path "$InstallDir\vdesk.agent.config.json" -Value $Config -Encoding UTF8
 

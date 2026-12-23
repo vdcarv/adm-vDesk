@@ -145,9 +145,26 @@ export function verifyAdminToken(token: string | undefined | null): AdminUser | 
   }
 }
 
+export function isSetupPasscodeRequired(): boolean {
+  return getAdminCount() === 0 && Boolean(process.env.ADMIN_PASSCODE?.trim());
+}
+
+export function isEnrollmentKeyRequired(): boolean {
+  return Boolean(process.env.AGENT_ENROLLMENT_KEY?.trim());
+}
+
+export function verifyAdminPasscode(rawPasscode: string): boolean {
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+  if (!envPasscode) return true;
+  if (!rawPasscode || typeof rawPasscode !== 'string') return false;
+  const passBuf = Buffer.from(rawPasscode.trim());
+  const envBuf = Buffer.from(envPasscode);
+  if (passBuf.length !== envBuf.length) return false;
+  return crypto.timingSafeEqual(passBuf, envBuf);
+}
+
 export function isSetupRequired(): boolean {
-  const hasEnvPasscode = Boolean(process.env.ADMIN_PASSCODE?.trim());
-  return !hasEnvPasscode && getAdminCount() === 0;
+  return getAdminCount() === 0;
 }
 
 export function authenticateAdminCredentials(email: string, password: string): AdminUser | null {
@@ -189,9 +206,26 @@ export function authenticateAdminCredentials(email: string, password: string): A
   };
 }
 
-export function claimFirstAdmin(params: { email: string; name: string; password: string }): AdminUser {
+export class SetupAuthorizationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SetupAuthorizationError';
+  }
+}
+
+export function claimFirstAdmin(params: {
+  email: string;
+  name: string;
+  password: string;
+  passcode?: string;
+}): AdminUser {
   if (!isSetupRequired()) {
     throw new Error('O administrador inicial já foi configurado.');
+  }
+  if (isSetupPasscodeRequired() && !verifyAdminPasscode(params.passcode || '')) {
+    throw new SetupAuthorizationError(
+      'Código de autorização inicial inválido. Informe o ADMIN_PASSCODE configurado no servidor.'
+    );
   }
   const { hash, salt } = hashPassword(params.password);
   const admin = createAdmin({

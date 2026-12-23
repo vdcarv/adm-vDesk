@@ -16,7 +16,10 @@ function getPrimaryLanIp(): string {
   return '127.0.0.1';
 }
 
+let beaconSocket: dgram.Socket | null = null;
+
 export function startLanBeacon(httpPort: number): void {
+  if (beaconSocket) return;
   try {
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
@@ -35,7 +38,19 @@ export function startLanBeacon(httpPort: number): void {
     });
 
     socket.bind(BEACON_PORT, '0.0.0.0');
+    beaconSocket = socket;
   } catch {
     // Non-fatal in sandboxed environments
   }
 }
+
+export function stopLanBeacon(): void {
+  if (!beaconSocket) return;
+  try {
+    beaconSocket.close();
+  } catch {
+    // ignore
+  }
+  beaconSocket = null;
+}
+

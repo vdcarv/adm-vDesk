@@ -647,3 +647,29 @@ export function listDiscoveredDevices(): StoredNetworkDevice[] {
   });
 }
 
+let dbClosed = false;
+
+export function checkDatabaseHealth(): boolean {
+  if (dbClosed) return false;
+  try {
+    const row = db.prepare('SELECT 1 as ok').get() as { ok: number } | undefined;
+    return Boolean(row && row.ok === 1);
+  } catch {
+    return false;
+  }
+}
+
+export function closeDatabaseGracefully(): void {
+  if (dbClosed) return;
+  dbClosed = true;
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // ignore checkpoint error during shutdown
+  }
+  try {
+    db.close();
+  } catch {
+    // ignore close race
+  }
+}

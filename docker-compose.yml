@@ -3,30 +3,51 @@ services:
     build: .
     container_name: vdesk-server
     restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    expose:
+      - "3000"
     environment:
       NODE_ENV: production
       PORT: "3000"
       VDESK_DATA_DIR: /app/data
-      SESSION_SECRET: ${SESSION_SECRET:-}
-      APP_URL: https://${VDESK_DOMAIN:-localhost}
+      SESSION_SECRET: ${SESSION_SECRET:?Defina SESSION_SECRET no arquivo .env (ex. openssl rand -hex 32)}
+      APP_URL: https://${VDESK_DOMAIN:?Defina VDESK_DOMAIN no arquivo .env (ex. seu-subdominio.duckdns.org)}
+      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      AGENT_ENROLLMENT_KEY: ${AGENT_ENROLLMENT_KEY:-}
     volumes:
       - vdesk_data:/app/data
+    cpus: 0.85
+    mem_limit: 3g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy:
     image: caddy:2-alpine
     container_name: vdesk-proxy
     restart: unless-stopped
     depends_on:
-      - vdesk
+      vdesk:
+        condition: service_healthy
     ports:
       - "80:80"
       - "443:443"
     environment:
-      VDESK_DOMAIN: ${VDESK_DOMAIN:-localhost}
+      VDESK_DOMAIN: ${VDESK_DOMAIN:?Defina VDESK_DOMAIN no arquivo .env (ex. seu-subdominio.duckdns.org)}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    cpus: 0.25
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   vdesk_data:

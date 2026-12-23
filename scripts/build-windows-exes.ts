@@ -45,8 +45,21 @@ async function main() {
   const port = Number((portArg ? portArg.slice(7) : process.env.PORT || '3000').trim()) || 3000;
   const groupName = (groupArg ? groupArg.slice(8) : '').trim() || 'Matriz — Administrativo';
 
-  const wsUrl = `ws://${serverIp}:${port}/ws/agent`;
-  const panelUrl = `http://${serverIp}:${port}`;
+  const appUrlEnv = String(process.env.APP_URL || '').trim();
+  let panelUrl = '';
+  let wsUrl = '';
+  if (appUrlEnv && appUrlEnv !== 'MY_APP_URL') {
+    const parsed = new URL(appUrlEnv);
+    if (parsed.protocol === 'https:') {
+      panelUrl = parsed.origin;
+      wsUrl = `wss://${parsed.host}/ws/agent`;
+    }
+  }
+  if (!panelUrl || !wsUrl) {
+    wsUrl = `ws://${serverIp}:${port}/ws/agent`;
+    panelUrl = `http://${serverIp}:${port}`;
+  }
+  const enrollmentKey = String(process.env.AGENT_ENROLLMENT_KEY || '').trim() || undefined;
 
   const outDir = path.resolve(process.cwd(), 'Executaveis');
   fs.mkdirSync(outDir, { recursive: true });
@@ -59,6 +72,7 @@ async function main() {
     wsUrl,
     groupName,
     agentBundleJs,
+    enrollmentKey,
   });
   fs.writeFileSync(path.join(outDir, 'vDesk-Estacao.exe'), stationExe);
   console.log('  OK -> Executaveis\\vDesk-Estacao.exe (Computadores / Usuários)');

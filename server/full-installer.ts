@@ -142,10 +142,19 @@ function collectProjectEntries(rootDir: string): ZipEntryInput[] {
     const base = path.basename(resolved).toLowerCase();
     if (
       base === '.env' ||
-      base.startsWith('.env.') && base !== '.env.example' ||
+      (base.startsWith('.env.') && base !== '.env.example') ||
+      base === '.session-secret' ||
       base.endsWith('.db') ||
       base.endsWith('.db-wal') ||
-      base.endsWith('.db-shm')
+      base.endsWith('.db-shm') ||
+      base.endsWith('.sqlite') ||
+      base.endsWith('.sqlite-wal') ||
+      base.endsWith('.sqlite-shm') ||
+      base.endsWith('.sqlite3') ||
+      base.endsWith('.pem') ||
+      base.endsWith('.key') ||
+      base.endsWith('.crt') ||
+      base.endsWith('.log')
     ) {
       return;
     }

@@ -385,8 +385,9 @@ namespace VDeskStationInstaller
             }
 
             string cfgJson = ReadResourceText("vdesk.agent.config.json");
-            string initialUrl = ExtractJsonField(cfgJson, "serverUrl", "ws://localhost:3000/ws/agent");
+            string initialUrl = ExtractJsonField(cfgJson, "serverUrl", "");
             string initialGroup = ExtractJsonField(cfgJson, "groupName", "Matriz — Administrativo");
+            string initialEnrollmentKey = ExtractJsonField(cfgJson, "enrollmentKey", "");
 
             if (!silent)
             {
@@ -398,7 +399,7 @@ namespace VDeskStationInstaller
 
             try
             {
-                InstallStation(initialUrl, initialGroup, null);
+                InstallStation(initialUrl, initialGroup, null, initialEnrollmentKey);
                 return 0;
             }
             catch
@@ -409,6 +410,13 @@ namespace VDeskStationInstaller
 
         public static void InstallStation(string serverUrl, string groupName, Action<string> log)
         {
+            string cfgJson = ReadResourceText("vdesk.agent.config.json");
+            string enrollmentKey = ExtractJsonField(cfgJson, "enrollmentKey", "");
+            InstallStation(serverUrl, groupName, log, enrollmentKey);
+        }
+
+        public static void InstallStation(string serverUrl, string groupName, Action<string> log, string enrollmentKey)
+        {
             if (log != null) log("Preparando pasta C:\\\\ProgramData\\\\vDesk\\\\Estacao...");
             string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             string installDir = Path.Combine(programData, "vDesk", "Estacao");
@@ -417,7 +425,13 @@ namespace VDeskStationInstaller
 
             string safeUrl = serverUrl.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
             string safeGroup = groupName.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
-            string customCfg = "{\\r\\n  \\"serverUrl\\": \\"" + safeUrl + "\\",\\r\\n  \\"groupName\\": \\"" + safeGroup + "\\",\\r\\n  \\"thumbnailIntervalMs\\": 10000\\r\\n}\\r\\n";
+            string enrollLine = "";
+            if (!string.IsNullOrEmpty(enrollmentKey))
+            {
+                string safeKey = enrollmentKey.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
+                enrollLine = ",\\r\\n  \\"enrollmentKey\\": \\"" + safeKey + "\\"";
+            }
+            string customCfg = "{\\r\\n  \\"serverUrl\\": \\"" + safeUrl + "\\",\\r\\n  \\"groupName\\": \\"" + safeGroup + "\\",\\r\\n  \\"thumbnailIntervalMs\\": 10000" + enrollLine + "\\r\\n}\\r\\n";
             File.WriteAllText(Path.Combine(installDir, "vdesk.agent.config.json"), customCfg, new UTF8Encoding(false));
 
             ExtractResource("vdesk-agent.cjs", Path.Combine(installDir, "vdesk-agent.cjs"));
@@ -508,17 +522,18 @@ namespace VDeskStationInstaller
             try
             {
                 Uri srvUri = new Uri(serverUrl.Replace("ws://", "http://").Replace("wss://", "https://"));
+                int srvPort = srvUri.Port > 0 ? srvUri.Port : (srvUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ? 443 : 80);
                 using (System.Net.Sockets.TcpClient tcp = new System.Net.Sockets.TcpClient())
                 {
-                    IAsyncResult ar = tcp.BeginConnect(srvUri.Host, srvUri.Port > 0 ? srvUri.Port : 3000, null, null);
+                    IAsyncResult ar = tcp.BeginConnect(srvUri.Host, srvPort, null, null);
                     if (ar.AsyncWaitHandle.WaitOne(2500))
                     {
                         tcp.EndConnect(ar);
-                        if (log != null) log("Conexao TCP com servidor " + srvUri.Host + ":" + (srvUri.Port > 0 ? srvUri.Port : 3000) + " confirmada!");
+                        if (log != null) log("Conexao TCP com servidor " + srvUri.Host + ":" + srvPort + " confirmada!");
                     }
                     else
                     {
-                        if (log != null) log("AVISO: Servidor " + srvUri.Host + ":" + (srvUri.Port > 0 ? srvUri.Port : 3000) + " nao respondeu na rede agora.");
+                        if (log != null) log("AVISO: Servidor " + srvUri.Host + ":" + srvPort + " nao respondeu na rede agora.");
                     }
                 }
             }
@@ -1618,6 +1633,7 @@ export function buildWindowsExeGeneratorBat(params: {
   panelUrl?: string;
   groupName: string;
   agentBundleJs: string;
+  enrollmentKey?: string;
 }): string {
   const winDir = path.resolve(process.cwd(), 'agent', 'windows');
   const readWin = (file: string) => {
@@ -1628,6 +1644,15 @@ export function buildWindowsExeGeneratorBat(params: {
   const panelUrl =
     params.panelUrl ||
     params.wsUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:').replace(/\/ws\/agent\/?$/i, '');
+
+  const agentConfig: Record<string, unknown> = {
+    serverUrl: params.wsUrl,
+    groupName: params.groupName,
+    thumbnailIntervalMs: 10000,
+  };
+  if (params.enrollmentKey) {
+    agentConfig.enrollmentKey = params.enrollmentKey;
+  }
 
   const manifestXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -1641,15 +1666,7 @@ export function buildWindowsExeGeneratorBat(params: {
 </assembly>`;
 
   const payload = {
-    'vdesk.agent.config.json': JSON.stringify(
-      {
-        serverUrl: params.wsUrl,
-        groupName: params.groupName,
-        thumbnailIntervalMs: 10000,
-      },
-      null,
-      2
-    ),
+    'vdesk.agent.config.json': JSON.stringify(agentConfig, null, 2),
     'vdesk-agent.cjs': params.agentBundleJs,
     'screen-capture.ps1': readWin('screen-capture.ps1'),
     'input-bridge.ps1': readWin('input-bridge.ps1'),
@@ -1775,6 +1792,7 @@ export async function compileWindowsExeOnServer(params: {
   panelUrl?: string;
   groupName?: string;
   agentBundleJs?: string;
+  enrollmentKey?: string;
   defaultPort?: number;
 }): Promise<Buffer> {
   if (process.platform !== 'win32') {
@@ -1828,19 +1846,18 @@ export async function compileWindowsExeOnServer(params: {
       const csPath = path.join(workDir, 'StationSetup.cs');
       const outExe = path.join(workDir, 'vDesk-Estacao.exe');
 
-      fs.writeFileSync(
-        cfgPath,
-        JSON.stringify(
-          {
-            serverUrl: params.wsUrl || 'ws://localhost:3000/ws/agent',
-            groupName: params.groupName || 'Matriz — Administrativo',
-            thumbnailIntervalMs: 10000,
-          },
-          null,
-          2
-        ),
-        'utf8'
-      );
+      if (!params.wsUrl) {
+        throw new Error('URL WebSocket do servidor não informada para compilar vDesk-Estacao.exe.');
+      }
+      const stationCfg: Record<string, unknown> = {
+        serverUrl: params.wsUrl,
+        groupName: params.groupName || 'Matriz — Administrativo',
+        thumbnailIntervalMs: 10000,
+      };
+      if (params.enrollmentKey) {
+        stationCfg.enrollmentKey = params.enrollmentKey;
+      }
+      fs.writeFileSync(cfgPath, JSON.stringify(stationCfg, null, 2), 'utf8');
       fs.writeFileSync(agentPath, params.agentBundleJs || '', 'utf8');
       fs.copyFileSync(path.join(winDir, 'screen-capture.ps1'), capPath);
       fs.copyFileSync(path.join(winDir, 'input-bridge.ps1'), inpPath);
@@ -1869,9 +1886,12 @@ export async function compileWindowsExeOnServer(params: {
       const cfgPath = path.join(workDir, 'vdesk.desktop.config.json');
       const csPath = path.join(workDir, 'VDeskDesktop.cs');
       const panelExe = path.join(workDir, 'vDesk-App.exe');
+      if (!params.panelUrl) {
+        throw new Error('URL pública do painel não informada para compilar vDesk-App.exe.');
+      }
       fs.writeFileSync(
         cfgPath,
-        JSON.stringify({ serverUrl: params.panelUrl || 'http://localhost:3000' }, null, 2),
+        JSON.stringify({ serverUrl: params.panelUrl }, null, 2),
         'utf8'
       );
       fs.writeFileSync(csPath, getPanelDesktopCSharpSource(), 'utf8');

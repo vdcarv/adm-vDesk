@@ -1,3 +1,9 @@
-{$VDESK_DOMAIN:localhost} {
+{$VDESK_DOMAIN} {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+
 	reverse_proxy vdesk:3000
 }

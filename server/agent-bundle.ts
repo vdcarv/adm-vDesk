@@ -31,6 +31,7 @@ export function buildSelfContainedBatInstaller(params: {
   wsUrl: string;
   groupName: string;
   agentBundleJs: string;
+  enrollmentKey?: string;
 }): string {
   const winDir = path.resolve(process.cwd(), 'agent', 'windows');
   const readWin = (file: string) => {
@@ -38,16 +39,17 @@ export function buildSelfContainedBatInstaller(params: {
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
   };
 
+  const agentConfig: Record<string, unknown> = {
+    serverUrl: params.wsUrl,
+    groupName: params.groupName,
+    thumbnailIntervalMs: 10000,
+  };
+  if (params.enrollmentKey) {
+    agentConfig.enrollmentKey = params.enrollmentKey;
+  }
+
   const payload = {
-    'vdesk.agent.config.json': JSON.stringify(
-      {
-        serverUrl: params.wsUrl,
-        groupName: params.groupName,
-        thumbnailIntervalMs: 10000,
-      },
-      null,
-      2
-    ),
+    'vdesk.agent.config.json': JSON.stringify(agentConfig, null, 2),
     'vdesk-agent.cjs': params.agentBundleJs,
     'windows/screen-capture.ps1': readWin('screen-capture.ps1'),
     'windows/input-bridge.ps1': readWin('input-bridge.ps1'),

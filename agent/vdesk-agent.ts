@@ -24,7 +24,8 @@ interface AgentConfig {
   thumbnailIntervalMs?: number;
 }
 
-const AGENT_VERSION = '1.8.0';
+const AGENT_VERSION = '1.9.0';
+const AGENT_PROTOCOL_VERSION = 2;
 const BEACON_PORT = 41234;
 const DIRECT_LAN_PORT = 19876;
 const DISCOVER_MAGIC = 'VDESK_DISCOVER';
@@ -5849,9 +5850,11 @@ async function startSilentAgent(): Promise<void> {
       return Boolean(directAdminWs && directAdminWs.readyState === WebSocket.OPEN && !multiAdminActive);
     };
 
+    const isWssServer = (): boolean => /^wss:\/\//i.test(serverUrl);
+
     let directEndpointRetryTimer: ReturnType<typeof setTimeout> | null = null;
     const publishDirectEndpoints = () => {
-      if (multiAdminActive || ws.readyState !== WebSocket.OPEN) return;
+      if (isWssServer() || multiAdminActive || ws.readyState !== WebSocket.OPEN) return;
       if (directPort <= 0) {
         if (!directEndpointRetryTimer) {
           directEndpointRetryTimer = setTimeout(() => {
@@ -5930,7 +5933,9 @@ async function startSilentAgent(): Promise<void> {
       cleanupTimers();
       updateTrayState('connecting');
       failedAttempts++;
-      logAgent('WARN', `Disconnected (${reason}); reconnecting in ${Math.round(reconnectDelay)}ms (failures=${failedAttempts})`);
+      const jitterMs = Math.round(Math.random() * 400);
+      const waitMs = Math.round(Math.min(reconnectDelay, 30000) + jitterMs);
+      logAgent('WARN', `Disconnected (${reason}); reconnecting in ${waitMs}ms (failures=${failedAttempts})`);
       setTimeout(async () => {
         if (config.serverUrl) {
           serverUrl = config.serverUrl;
@@ -5941,7 +5946,7 @@ async function startSilentAgent(): Promise<void> {
           }
         }
         connect();
-      }, reconnectDelay);
+      }, waitMs);
       reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
     };
 
@@ -6575,6 +6580,7 @@ async function startSilentAgent(): Promise<void> {
             localIp: getLocalIp(),
             windowsUser: activeUser,
             agentVersion: AGENT_VERSION,
+            protocolVersion: AGENT_PROTOCOL_VERSION,
             monitors,
             locked,
           })
@@ -6595,12 +6601,36 @@ async function startSilentAgent(): Promise<void> {
       }
 
       switch (msg.type) {
+        case 'server:auth_error': {
+          if (authWaitTimer) {
+            clearTimeout(authWaitTimer);
+            authWaitTimer = null;
+          }
+          const errText = typeof msg.error === 'string' && msg.error ? msg.error : 'Autenticação recusada pelo servidor.';
+          logAgent('ERROR', `Server rejected agent auth: ${errText}`);
+          updateTrayState('connecting');
+          reconnectDelay = Math.max(reconnectDelay, 10000);
+          break;
+        }
+
         case 'server:auth_ok': {
           if (authWaitTimer) {
             clearTimeout(authWaitTimer);
             authWaitTimer = null;
           }
-          logAgent('INFO', `Authenticated with server (machineId=${machineId}, accessCode=${typeof msg.accessCode === 'string' ? msg.accessCode : currentAccessCode})`);
+          if (
+            typeof msg.minAgentProtocolVersion === 'number' &&
+            msg.minAgentProtocolVersion > AGENT_PROTOCOL_VERSION
+          ) {
+            logAgent(
+              'ERROR',
+              `Incompatible protocol: server requires >=${msg.minAgentProtocolVersion}, agent is v${AGENT_VERSION} (protocol=${AGENT_PROTOCOL_VERSION}). Reinstall updated agent.`
+            );
+            updateTrayState('connecting');
+            ws.close(4004, 'Agent protocol outdated');
+            break;
+          }
+          logAgent('INFO', `Authenticated with server (machineId=${machineId}, version=${AGENT_VERSION}, protocol=${AGENT_PROTOCOL_VERSION}, accessCode=${typeof msg.accessCode === 'string' ? msg.accessCode : currentAccessCode})`);
           if (typeof msg.accessCode === 'string' && msg.accessCode) {
             const saved = saveAccessCode(msg.accessCode);
             if (saved) currentAccessCode = saved;
@@ -6623,6 +6653,7 @@ async function startSilentAgent(): Promise<void> {
                   hostname: os.hostname(),
                   localIp: getLocalIp(),
                   windowsUser: activeUser,
+                  agentVersion: AGENT_VERSION,
                   monitors,
                   locked,
                 })
@@ -7043,7 +7074,21 @@ async function startSilentAgent(): Promise<void> {
     });
 
     ws.on('error', (err) => {
-      logAgent('WARN', `WebSocket error: ${err instanceof Error ? err.message : String(err)}`);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errCode = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+      const combined = `${errCode} ${errMsg}`;
+      const isTlsIssue =
+        /CERT_|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT|DEPTH_ZERO_SELF_SIGNED|ERR_TLS_|ERR_SSL_|HOSTNAME_MISMATCH|certificate|tls|ssl/i.test(
+          combined
+        );
+      if (isTlsIssue) {
+        logAgent(
+          'ERROR',
+          `TLS/HTTPS certificate validation failed for ${serverUrl} (${errCode || 'TLS_ERROR'}): ${errMsg}. Verifique se o domínio, o certificado Let's Encrypt do Caddy e a data/hora do Windows estão corretos.`
+        );
+      } else {
+        logAgent('WARN', `WebSocket error (${errCode || 'WS_ERROR'}): ${errMsg}`);
+      }
     });
   };
 

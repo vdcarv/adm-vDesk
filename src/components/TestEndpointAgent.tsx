@@ -10,6 +10,7 @@ import type {
 
 interface TestEndpointAgentProps {
   groups: string[];
+  enrollmentKeyRequired?: boolean;
 }
 
 interface VirtualFsItem {
@@ -62,13 +63,16 @@ const INITIAL_VFS: Record<string, VirtualFsItem> = {
 
 export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
   groups,
+  enrollmentKeyRequired = false,
 }) => {
   const [hostname, setHostname] = useState('VDSK-FIN-042');
   const [windowsUser, setWindowsUser] = useState('lucas.ferreira');
   const [groupName, setGroupName] = useState(groups[0] || 'Matriz — Administrativo');
+  const [enrollmentKey, setEnrollmentKey] = useState('');
   const [connected, setConnected] = useState(false);
   const [statusMsg, setStatusMsg] = useState('Desconectado');
   const [inSession, setInSession] = useState(false);
+  const authErrorRef = useRef<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -323,6 +327,7 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
   };
 
   const startAgent = () => {
+    authErrorRef.current = null;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/agent`);
     wsRef.current = ws;
@@ -356,7 +361,7 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
       ws.send(
         JSON.stringify({
           type: 'agent:auth',
-          enrollmentKey: '',
+          enrollmentKey: enrollmentKey.trim(),
           machineId: `wks-test-${hostname.toLowerCase().replace(/[^a-z0-9-]/g, '')}`,
           hostname: hostname.trim() || 'VDSK-TEST-01',
           groupName,
@@ -389,7 +394,9 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
           if (!streamingRef.current) sendCanvasFrame(true);
         }, 5000);
       } else if (msg.type === 'server:auth_error') {
-        setStatusMsg(String(msg.error || 'Chave recusada'));
+        const errText = String(msg.error || 'Chave recusada');
+        authErrorRef.current = errText;
+        setStatusMsg(errText);
       } else if (msg.type === 'server:session_attach') {
         streamingRef.current = true;
         setInSession(true);
@@ -654,7 +661,7 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
       streamingRef.current = false;
       setConnected(false);
       setInSession(false);
-      setStatusMsg('Desconectado');
+      setStatusMsg(authErrorRef.current || 'Desconectado');
     };
   };
 
@@ -738,6 +745,22 @@ export const TestEndpointAgent: React.FC<TestEndpointAgentProps> = ({
           </select>
         </div>
       </div>
+
+      {enrollmentKeyRequired && (
+        <div>
+          <label className="block text-xs font-semibold text-[#D1D5DB] mb-1">
+            Chave de enrollment (AGENT_ENROLLMENT_KEY)
+          </label>
+          <input
+            type="password"
+            disabled={connected}
+            value={enrollmentKey}
+            onChange={(e) => setEnrollmentKey(e.target.value)}
+            placeholder="Obrigatória neste servidor para autorizar a estação de teste"
+            className="w-full px-3 py-1.5 text-xs font-mono bg-[#0C0E13] border border-[#2D3342] text-[#F3F4F6] placeholder:text-[#6B7280] rounded-lg disabled:opacity-50"
+          />
+        </div>
+      )}
 
       <div className="flex items-center justify-between text-xs text-[#9CA3AF] border-t border-[#222733] pt-3">
         <span className="inline-flex items-center gap-1.5">

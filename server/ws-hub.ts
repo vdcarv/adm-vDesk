@@ -22,6 +22,9 @@ import {
   upsertMachineFromAgent,
 } from './db.ts';
 
+const SERVER_PROTOCOL_VERSION = 2;
+const MIN_AGENT_PROTOCOL_VERSION = 1;
+
 interface PendingAgentConsent {
   sessionId: string;
   adminConnId: string;
@@ -68,6 +71,9 @@ const pendingAgentReconnects = new Map<
     timer: ReturnType<typeof setTimeout>;
   }
 >();
+
+let activeWss: WebSocketServer | null = null;
+let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
 
 function getClientIp(req: IncomingMessage): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -197,8 +203,11 @@ export function attachWebSocketHub(httpServer: HttpServer): void {
     });
   });
 
+  activeWss = wss;
+
   // Periodic heartbeat check + protocol ping/pong watchdog for half-open sockets
-  setInterval(() => {
+  if (heartbeatInterval) clearInterval(heartbeatInterval);
+  heartbeatInterval = setInterval(() => {
     for (const [id, agent] of agents.entries()) {
       if (agent.socket.readyState !== WebSocket.OPEN) {
         agents.delete(id);
@@ -248,6 +257,41 @@ export function attachWebSocketHub(httpServer: HttpServer): void {
       }
     }
   }, 15000);
+}
+
+export function closeWebSocketHub(): void {
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
+  for (const held of pendingAgentReconnects.values()) {
+    clearTimeout(held.timer);
+  }
+  pendingAgentReconnects.clear();
+  for (const agent of agents.values()) {
+    try {
+      agent.socket.close(1001, 'Server shutting down');
+    } catch {
+      // ignore
+    }
+  }
+  agents.clear();
+  for (const admin of admins.values()) {
+    try {
+      admin.socket.close(1001, 'Server shutting down');
+    } catch {
+      // ignore
+    }
+  }
+  admins.clear();
+  if (activeWss) {
+    try {
+      activeWss.close();
+    } catch {
+      // ignore
+    }
+    activeWss = null;
+  }
 }
 
 function forwardAgentReplyToAdmin(
@@ -415,9 +459,30 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
         : { valid: true, groupName: 'Matriz — Administrativo' };
 
       if (!check.valid) {
-        safeSend(ws, { type: 'server:auth_error', error: 'Estação não autorizada pelo servidor.' });
+        const attemptedHost = String(msg.hostname || 'desconhecida').slice(0, 80);
+        console.warn(`[vDesk agent] Rejected unauthorized station hostname=${attemptedHost} remote=${ipAddress}`);
+        safeSend(ws, {
+          type: 'server:auth_error',
+          error: 'Estação não autorizada pelo servidor. Verifique a chave de enrollment (AGENT_ENROLLMENT_KEY).',
+        });
         ws.close(4003, 'Unauthorized station');
         return;
+      }
+
+      if (msg.protocolVersion !== undefined) {
+        const protoVer = Number(msg.protocolVersion);
+        if (!Number.isInteger(protoVer) || protoVer < MIN_AGENT_PROTOCOL_VERSION || protoVer > SERVER_PROTOCOL_VERSION) {
+          const attemptedHost = String(msg.hostname || 'desconhecida').slice(0, 80);
+          console.warn(
+            `[vDesk agent] Incompatible protocolVersion=${String(msg.protocolVersion)} from hostname=${attemptedHost} remote=${ipAddress}`
+          );
+          safeSend(ws, {
+            type: 'server:auth_error',
+            error: `Versão de protocolo do agente incompatível (${String(msg.protocolVersion)}). Atualize o servidor ou o agente (suportado: ${MIN_AGENT_PROTOCOL_VERSION}–${SERVER_PROTOCOL_VERSION}).`,
+          });
+          ws.close(4004, 'Incompatible protocol version');
+          return;
+        }
       }
 
       clearTimeout(authTimeout);
@@ -488,6 +553,8 @@ function handleAgentConnection(ws: WebSocket, req: IncomingMessage): void {
         accessCode: machine.accessCode,
         unattendedMode: true,
         requireUserConsent: machine.requireConsent,
+        serverProtocolVersion: SERVER_PROTOCOL_VERSION,
+        minAgentProtocolVersion: MIN_AGENT_PROTOCOL_VERSION,
       });
 
       if (existingAdmins.size > 0) {

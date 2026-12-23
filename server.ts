@@ -14,15 +14,20 @@ import {
 import { buildTotalUninstallerBat } from './server/uninstaller.ts';
 import {
   type AuthenticatedRequest,
+  SetupAuthorizationError,
   authenticateAdminCredentials,
   claimFirstAdmin,
   hashPassword,
+  isEnrollmentKeyRequired,
+  isSetupPasscodeRequired,
   isSetupRequired,
   issueAdminToken,
   requireAdmin,
   verifyAdminToken,
 } from './server/auth.ts';
 import {
+  checkDatabaseHealth,
+  closeDatabaseGracefully,
   createAdmin,
   createGroup,
   deleteMachine,
@@ -32,11 +37,12 @@ import {
   setAdminActive,
   updateMachineMetadata,
 } from './server/db.ts';
-import { startLanBeacon } from './server/lan-beacon.ts';
+import { startLanBeacon, stopLanBeacon } from './server/lan-beacon.ts';
 import { getMergedNetworkDevices, runNetworkDiscoveryScan } from './server/network-scanner.ts';
 import {
   attachWebSocketHub,
   broadcastMachinesSnapshot,
+  closeWebSocketHub,
   getEnrichedMachineByAccessCode,
   getEnrichedMachines,
 } from './server/ws-hub.ts';
@@ -48,26 +54,96 @@ const app = express();
 app.set('trust proxy', true);
 app.use(express.json({ limit: '2mb' }));
 
+function isPrivateOrLoopbackHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '0.0.0.0') {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  // Single-label Docker service hostnames (e.g. "vdesk") have no dot and are not public
+  if (!host.includes('.') && !host.includes(':')) {
+    return true;
+  }
+  // Unique-local / link-local IPv6
+  if (/^(fc|fd|fe80:)/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function getConfiguredHttpsAppUrl(): URL | null {
+  const raw = String(process.env.APP_URL || '').trim();
+  if (!raw || raw === 'MY_APP_URL') return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' && parsed.hostname) {
+      return parsed;
+    }
+  } catch {
+    // invalid APP_URL handled below
+  }
+  return null;
+}
+
 function resolvePublicUrls(req: express.Request): { panelUrl: string; wsUrl: string } {
+  // When APP_URL is a valid https:// URL, it is the unconditional source of truth.
+  // Forged x-forwarded-* or Host headers cannot poison installer URLs.
+  const configuredHttps = getConfiguredHttpsAppUrl();
+  if (configuredHttps) {
+    if (isPrivateOrLoopbackHost(configuredHttps.hostname)) {
+      throw new Error(
+        `APP_URL inválida para instalador HTTPS (${configuredHttps.origin}): use um domínio público válido em vez de localhost ou IP interno.`
+      );
+    }
+    return {
+      panelUrl: configuredHttps.origin,
+      wsUrl: `wss://${configuredHttps.host}/ws/agent`,
+    };
+  }
+
   const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
   const rawHost = fwdHost || String(req.headers.host || '').trim() || `localhost:${PORT}`;
-  const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : `localhost:${PORT}`;
+  const isValidHost =
+    /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ||
+    /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(rawHost);
+  if (!isValidHost) {
+    throw new Error('Cabeçalho Host inválido para gerar instalador.');
+  }
 
   const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  const appUrlEnv = String(process.env.APP_URL || '').trim();
-  const isHttps =
-    fwdProto === 'https' ||
-    req.secure ||
-    (appUrlEnv.startsWith('https://') && !fwdHost && !req.headers.host);
+  const isHttps = fwdProto === 'https' || req.secure;
+  const hostnameOnly = rawHost.startsWith('[')
+    ? rawHost.slice(1, rawHost.indexOf(']'))
+    : rawHost.split(':')[0];
+
+  if (isHttps && isPrivateOrLoopbackHost(hostnameOnly)) {
+    throw new Error(
+      'Não é possível gerar instalador HTTPS apontando para localhost ou IP interno. Defina APP_URL=https://seu-dominio no servidor.'
+    );
+  }
 
   return {
-    panelUrl: `${isHttps ? 'https' : 'http'}://${safeHost}`,
-    wsUrl: `${isHttps ? 'wss' : 'ws'}://${safeHost}/ws/agent`,
+    panelUrl: `${isHttps ? 'https' : 'http'}://${rawHost}`,
+    wsUrl: `${isHttps ? 'wss' : 'ws'}://${rawHost}/ws/agent`,
   };
 }
 
-// Health endpoint
+// Health endpoint (verifies real SQLite accessibility without exposing sensitive info)
 app.get('/api/health', (_req, res) => {
+  if (!checkDatabaseHealth()) {
+    res.status(503).json({ status: 'error', service: 'vDesk Server' });
+    return;
+  }
   res.json({ status: 'ok', service: 'vDesk Server' });
 });
 
@@ -78,6 +154,8 @@ app.get('/api/auth/status', (req, res) => {
   const admin = verifyAdminToken(token);
   res.json({
     needsSetup: isSetupRequired(),
+    setupRequiresPasscode: isSetupPasscodeRequired(),
+    enrollmentKeyRequired: isEnrollmentKeyRequired(),
     authenticated: Boolean(admin),
     admin: admin || null,
   });
@@ -89,15 +167,24 @@ app.post('/api/auth/setup', (req, res) => {
       res.status(409).json({ error: 'O administrador inicial já foi configurado.' });
       return;
     }
-    const { email, name, password } = req.body as { email?: string; name?: string; password?: string };
+    const { email, name, password, passcode } = req.body as {
+      email?: string;
+      name?: string;
+      password?: string;
+      passcode?: string;
+    };
     if (!email || !name || !password || password.length < 8) {
       res.status(400).json({ error: 'Informe nome, e-mail corporativo e senha com mínimo de 8 caracteres.' });
       return;
     }
-    const admin = claimFirstAdmin({ email, name, password });
+    const admin = claimFirstAdmin({ email, name, password, passcode });
     const token = issueAdminToken(admin);
     res.json({ token, admin });
   } catch (err) {
+    if (err instanceof SetupAuthorizationError) {
+      res.status(403).json({ error: err.message });
+      return;
+    }
     res.status(400).json({ error: err instanceof Error ? err.message : 'Falha na configuração inicial.' });
   }
 });
@@ -250,10 +337,12 @@ app.get('/api/download/station-installer', requireAdmin, async (req, res) => {
     const safeGroup = rawGroup.replace(/[^a-zA-Z0-9À-ÿ _.-]/g, '').slice(0, 64) || 'Matriz — Administrativo';
 
     const agentBundleJs = await getCompiledAgentBundle();
+    const enrollmentKey = process.env.AGENT_ENROLLMENT_KEY?.trim() || '';
     const batContent = buildSelfContainedBatInstaller({
       wsUrl,
       groupName: safeGroup,
       agentBundleJs,
+      enrollmentKey: enrollmentKey || undefined,
     });
 
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -283,16 +372,19 @@ app.get('/api/download/uninstaller', requireAdmin, (_req, res) => {
 // Native Windows .EXE Generator (compiles vDesk-Estacao.exe + vDesk-Servidor.exe via built-in .NET csc.exe)
 app.get('/api/download/exe-builder', requireAdmin, async (req, res) => {
   try {
-    const { wsUrl } = resolvePublicUrls(req);
+    const { panelUrl, wsUrl } = resolvePublicUrls(req);
 
     const rawGroup = String(req.query.group || 'Matriz — Administrativo');
     const safeGroup = rawGroup.replace(/[^a-zA-Z0-9À-ÿ _.-]/g, '').slice(0, 64) || 'Matriz — Administrativo';
 
     const agentBundleJs = await getCompiledAgentBundle();
+    const enrollmentKey = process.env.AGENT_ENROLLMENT_KEY?.trim() || '';
     const batContent = buildWindowsExeGeneratorBat({
       wsUrl,
+      panelUrl,
       groupName: safeGroup,
       agentBundleJs,
+      enrollmentKey: enrollmentKey || undefined,
     });
 
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -339,11 +431,13 @@ app.get('/api/download/station-exe', requireAdmin, async (req, res) => {
     const safeGroup = rawGroup.replace(/[^a-zA-Z0-9À-ÿ _.-]/g, '').slice(0, 64) || 'Matriz — Administrativo';
 
     const agentBundleJs = await getCompiledAgentBundle();
+    const enrollmentKey = process.env.AGENT_ENROLLMENT_KEY?.trim() || '';
     const exeBuffer = await compileWindowsExeOnServer({
       kind: 'station',
       wsUrl,
       groupName: safeGroup,
       agentBundleJs,
+      enrollmentKey: enrollmentKey || undefined,
     });
 
     res.setHeader('Content-Type', 'application/vnd.microsoft.portable-executable');
@@ -426,8 +520,44 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
+    const publicHttps = getConfiguredHttpsAppUrl();
     console.log(`[vDesk] Servidor ativo em http://0.0.0.0:${PORT}`);
+    if (publicHttps) {
+      console.log(`[vDesk] URL pública configurada: ${publicHttps.origin} (WSS: wss://${publicHttps.host}/ws/agent)`);
+      if (isSetupRequired() && !isSetupPasscodeRequired()) {
+        console.warn('[vDesk] AVISO: Nenhum administrador cadastrado e ADMIN_PASSCODE não definido. Defina ADMIN_PASSCODE para proteger o primeiro acesso.');
+      }
+      if (!isEnrollmentKeyRequired()) {
+        console.warn('[vDesk] AVISO: AGENT_ENROLLMENT_KEY não definida. Recomenda-se definir para restringir o cadastro de estações.');
+      }
+    }
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[vDesk] Recebido ${signal}. Encerrando com segurança...`);
+
+    const forceTimer = setTimeout(() => {
+      closeDatabaseGracefully();
+      process.exit(0);
+    }, 8000);
+    forceTimer.unref();
+
+    stopLanBeacon();
+    closeWebSocketHub();
+
+    httpServer.close(() => {
+      closeDatabaseGracefully();
+      clearTimeout(forceTimer);
+      console.log('[vDesk] Encerramento concluído.');
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();

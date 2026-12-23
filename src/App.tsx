@@ -52,6 +52,8 @@ export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [splashMode, setSplashMode] = useState<'entrance' | 'loop' | null>('entrance');
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupRequiresPasscode, setSetupRequiresPasscode] = useState(false);
+  const [enrollmentKeyRequired, setEnrollmentKeyRequired] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [admin, setAdmin] = useState<AdminUser | null>(null);
 
@@ -135,8 +137,10 @@ export default function App() {
   useEffect(() => {
     fetch('/api/auth/status')
       .then((r) => r.json())
-      .then((data: { needsSetup: boolean }) => {
+      .then((data: { needsSetup: boolean; setupRequiresPasscode?: boolean; enrollmentKeyRequired?: boolean }) => {
         setNeedsSetup(Boolean(data.needsSetup));
+        setSetupRequiresPasscode(Boolean(data.setupRequiresPasscode));
+        setEnrollmentKeyRequired(Boolean(data.enrollmentKeyRequired));
       })
       .catch(() => {})
       .finally(() => setCheckingAuth(false));
@@ -901,6 +905,7 @@ export default function App() {
         {!checkingAuth && (
           <AuthGate
             needsSetup={needsSetup}
+            setupRequiresPasscode={setupRequiresPasscode}
             onAuthenticated={handleAuthenticated}
             onReplaySplash={() => setSplashMode('loop')}
           />
@@ -1005,7 +1010,10 @@ export default function App() {
               onDownloadUninstaller={handleDownloadUninstaller}
               onCreateGroup={handleCreateGroup}
             />
-            <TestEndpointAgent groups={groups.map((g) => g.name)} />
+            <TestEndpointAgent
+              groups={groups.map((g) => g.name)}
+              enrollmentKeyRequired={enrollmentKeyRequired}
+            />
           </div>
         </main>
       </div>
